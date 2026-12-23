@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.env
+projects/
+/MyProject/
+/NewProject/
+/photos/
+/video.mp4
+.smoke/
+/Ultralytics/
+*.pt
+**/annotations.db*
+.idea/
+.vscode/

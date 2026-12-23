@@ -1,0 +1,143 @@
+"""Shared snapshot, split allocation and staged dataset publication."""
+import math
+import random
+import shutil
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+@dataclass
+class Sample:
+    key: int
+    path: Path
+    width: int
+    height: int
+    boxes: list
+
+    @property
+    def filename(self):
+        return f"{self.key}{self.path.suffix.lower()}"
+
+
+@dataclass
+class Dataset:
+    names: list
+    samples: list
+    missing: list
+
+    @property
+    def counts(self):
+        return Counter(box[0] for item in self.samples for box in item.boxes)
+
+    def selected(self, skip_empty):
+        return [s for s in self.samples if s.boxes or not skip_empty]
+
+
+def inspect_dataset(project):
+    samples, missing = [], []
+    boxes = defaultdict(list)
+    folder = project.root / "images"
+    with closing(sqlite3.connect(project.database)) as db:
+        db.execute("BEGIN")
+        names = dict(db.execute("SELECT id,name FROM classes ORDER BY id"))
+        indices = {key: i for i, key in enumerate(names)}
+        for image, cls, *coords in db.execute(
+            "SELECT image_id,class_id,x_min,y_min,x_max,y_max FROM annotations ORDER BY id"
+        ):
+            if cls not in indices:
+                raise ValueError(f"Unknown class for image {image}")
+            boxes[image].append((indices[cls], *coords))
+        for key, name, w, h in db.execute("SELECT id,filename,width,height FROM images ORDER BY id"):
+            path = folder / name
+            if Path(name).name != name or path.is_symlink():
+                raise ValueError(f"Invalid image path: {name}")
+            annotations = boxes.pop(key, [])
+            item = Sample(key, path, w, h, annotations)
+            (samples if path.is_file() else missing).append(item)
+    if boxes:
+        raise ValueError("Annotations refer to unknown images")
+    return Dataset(list(names.values()), samples, missing)
+
+
+def split_counts(total, val, test=0):
+    if not (0 < val < 1 and 0 <= test < 1 and val + test < 1):
+        raise ValueError("Training and validation must both be positive. Percentages must total 100%.")
+    weights = {"train": 1-val-test, "val": val}
+    if test:
+        weights["test"] = test
+    if total < len(weights):
+        raise ValueError(f"Select at least {len(weights)} images for this split.")
+    targets = {k: total*v for k, v in weights.items()}
+    sizes = {k: max(1, math.floor(v)) for k, v in targets.items()}
+    while sum(sizes.values()) < total:
+        sizes[max(sizes, key=lambda k: targets[k]-sizes[k])] += 1
+    while sum(sizes.values()) > total:
+        sizes[max((k for k in sizes if sizes[k] > 1), key=lambda k: sizes[k]-targets[k])] -= 1
+    return sizes
+
+
+def validate(item, decode):
+    w, h = item.width, item.height
+    for _, left, top, right, bottom in item.boxes:
+        if not (0 <= left < right <= w and 0 <= top < bottom <= h):
+            raise ValueError(f"Invalid box in {item.path.name}")
+    if decode:
+        import cv2
+        import numpy as np
+        data = np.fromfile(item.path, dtype=np.uint8)
+        frame = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        if frame is None or frame.shape[:2] != (h, w):
+            raise ValueError(f"Unreadable or changed image: {item.path.name}")
+
+
+class Exporter:
+    def __init__(self, seed=42):
+        self.seed = seed
+
+    def export(self, project, out_dir, split=0.2, *, test=0, skip_empty=True,
+               decode=True, progress=None, checkpoint=None):
+        data = inspect_dataset(project)
+        for item in data.missing:
+            if item.boxes:
+                raise ValueError(f"Missing annotated image: {item.path.name}")
+        if not data.names or any(not name.strip() for name in data.names):
+            raise ValueError("Create valid classes before exporting.")
+        items = data.selected(skip_empty)
+        sizes = split_counts(len(items), split, test)
+        random.Random(self.seed).shuffle(items)
+        target = Path(out_dir).absolute()
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"Choose a new output folder. Already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=target.parent) as tmp:
+            root = Path(tmp) / "dataset"
+            root.mkdir()
+            groups = {}
+            done = 0
+            for group, count in sizes.items():
+                groups[group] = items[done:done+count]
+                for item in groups[group]:
+                    if checkpoint:
+                        checkpoint()
+                    validate(item, decode)
+                    self.write_sample(root, group, item, data.names)
+                    done += 1
+                    if progress:
+                        progress(done, len(items))
+            result = self.finish(root, groups, data.names)
+            if checkpoint:
+                checkpoint()
+            root.rename(target)
+        return target / result
+
+    def write_sample(self, root, group, item, names):
+        directory = root / "images" / group
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(item.path, directory / item.filename)
+
+    def finish(self, root, groups, names):
+        raise NotImplementedError
