@@ -2,11 +2,16 @@
 import sqlite3
 from contextlib import contextmanager, closing
 from app.core.annotations import next_color
+from app.core.tracks import ensure_tables
+from app.core.auto_annotate import ensure_review_tables
 
 
 class Editor:
     def __init__(self, project):
         self.project = project
+        with self.connection() as db:
+            ensure_tables(db)
+            ensure_review_tables(db)
 
     @contextmanager
     def connection(self):
@@ -46,6 +51,7 @@ class Editor:
                 if replacement == key:
                     raise ValueError("Choose a different class.")
                 db.execute("UPDATE annotations SET class_id=? WHERE class_id=?", (replacement, key))
+                db.execute("UPDATE tracks SET class_id=? WHERE class_id=?", (replacement, key))
             elif delete_count:
                 deleted = db.execute("DELETE FROM annotations WHERE class_id=?", (key,))
                 if deleted.rowcount != delete_count:
@@ -62,6 +68,8 @@ class Editor:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if before:
+                if db.execute("SELECT 1 FROM track_points WHERE box=?", (before[0],)).fetchone():
+                    raise ValueError("Use a track edit for this box.")
                 row = db.execute("SELECT id,class_id,x_min,y_min,x_max,y_max FROM annotations "
                                  "WHERE image_id=? AND id=?", (image, before[0])).fetchone()
                 if row != before:

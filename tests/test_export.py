@@ -128,3 +128,48 @@ def test_gui_export(project):
         assert page.last_yaml.is_file()
     finally:
         workspace.close()
+
+
+def test_control_click_areas(project):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    app = QApplication.instance() or QApplication([])
+    workspace = Workspace()
+    try:
+        workspace.show()
+        workspace.open_project(project.root)
+        workspace.show_export()
+        app.processEvents()
+        page = workspace.export_page
+        for field in (page.seed, page.parts[0], workspace.training.epochs,
+                      workspace.detection.confidence, workspace.detection.iou, workspace.preview.step):
+            if field is workspace.training.epochs:
+                workspace.stack.setCurrentWidget(workspace.training)
+                app.processEvents()
+            if field is workspace.detection.confidence:
+                workspace.stack.setCurrentWidget(workspace.detection)
+                app.processEvents()
+            if field is workspace.preview.step:
+                workspace.show_collection()
+                workspace.preview.show()
+                app.processEvents()
+            initial = field.value()
+            right = field.rect().right()
+            middle = field.height() // 2
+            QTest.mouseClick(field, Qt.LeftButton, pos=QPoint(right - 62, middle))
+            QTest.mouseClick(field, Qt.LeftButton, pos=QPoint(right - 16, 2))
+            assert field.value() == pytest.approx(initial)
+            QTest.mouseClick(field, Qt.LeftButton, pos=QPoint(right - 16, middle))
+            assert field.value() == pytest.approx(initial + field.singleStep())
+            QTest.mouseClick(field, Qt.LeftButton, pos=QPoint(right - 40, middle))
+            assert field.value() == pytest.approx(initial)
+        for box in (page.skip, page.decode):
+            label = box.text()
+            assert label and box.isChecked()
+            QTest.mouseClick(box, Qt.LeftButton, pos=QPoint(10, box.height() // 2))
+            assert not box.isChecked() and box.text() == label
+            QTest.mouseClick(box, Qt.LeftButton, pos=QPoint(48, box.height() // 2))
+            assert box.isChecked() and box.text() == label
+    finally:
+        workspace.close()

@@ -1,0 +1,347 @@
+"""Desktop training controls. Torch and Ultralytics stay in child processes."""
+import codecs
+import json
+from pathlib import Path
+import re
+import sys
+
+from app.gui import theme
+from app.gui.i18n import tr, say
+from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
+from PySide6.QtWidgets import (
+    QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from app.core.trainer import latest_dataset, metrics, training_command
+
+
+class Plot(QWidget):
+    def __init__(self, caption, color, column):
+        super().__init__()
+        self.caption, self.color, self.column = caption, QColor(color), column
+        self.samples = []
+        self.setMinimumSize(180, 126)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            panel, text, muted, grid, accent = theme.chart_colors(self)
+            self.color = QColor(muted if self.column == 1 else accent)
+            painter.fillRect(self.rect(), QColor(panel))
+            painter.setPen(QColor(text))
+            painter.drawText(12, 22, tr(self, self.caption))
+            if not self.samples:
+                painter.drawText(self.rect(), Qt.AlignCenter, tr(self, "Waiting for first epoch"))
+                return
+            values = [row[self.column] for row in self.samples]
+            ceiling = max(max(values), 0.001) if self.column == 1 else 1
+            painter.setPen(self.color)
+            painter.drawText(self.rect().adjusted(0, 6, -12, 0),
+                             Qt.AlignRight | Qt.AlignTop, f"{values[-1]:.4f}")
+            width, height = self.width() - 62, self.height() - 66
+            painter.setPen(QColor(muted))
+            for fraction in (0, 0.5, 1):
+                y = round(38 + height * (1 - fraction))
+                painter.drawText(6, y + 4, f"{ceiling * fraction:.2g}")
+                painter.setPen(QColor(grid))
+                painter.drawLine(48, y, self.width() - 12, y)
+                painter.setPen(QColor(muted))
+            painter.drawText(48, self.height() - 8, tr(self, "Epoch 1"))
+            last = self.samples[-1][0]
+            if last > 1:
+                painter.drawText(self.width() - 48, self.height() - 8, str(last))
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QPen(self.color, 2))
+            points = [QPointF(50 + width * (row[0] - 1) / max(1, last - 1),
+                              38 + height * (1 - row[self.column] / ceiling))
+                      for row in self.samples]
+            if len(points) > 1:
+                painter.drawPolyline(points)
+            painter.setBrush(self.color)
+            painter.drawEllipse(points[-1], 3, 3)
+
+
+class TrainingPage(QWidget):
+    busy = Signal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.project = self.directory = self.last_export = None
+        self.running = self.stopping = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(16)
+        title = QLabel("Model training")
+        title.setObjectName("title")
+        header = QHBoxLayout()
+        header.addWidget(title, 1)
+        self.settings_toggle = QPushButton("Hide settings")
+        self.settings_toggle.setCheckable(True)
+        self.settings_toggle.toggled.connect(self.update_view)
+        self.expand = QPushButton("Expand log")
+        self.expand.setCheckable(True)
+        self.expand.toggled.connect(self.update_view)
+        header.addWidget(self.settings_toggle)
+        header.addWidget(self.expand)
+        layout.addLayout(header)
+        body = QHBoxLayout()
+        body.setSpacing(20)
+        layout.addLayout(body, 1)
+        self.form = QWidget()
+        self.form.setObjectName("panel")
+        form = QFormLayout(self.form)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setSpacing(12)
+        body.addWidget(self.form, 2)
+        self.dataset = QLineEdit()
+        self.dataset.setPlaceholderText("Select data.yaml")
+        self.dataset.textChanged.connect(self.dataset.setToolTip)
+        picker = QHBoxLayout()
+        picker.addWidget(self.dataset, 1)
+        browse = QPushButton("Browse")
+        browse.clicked.connect(self.browse)
+        picker.addWidget(browse)
+        form.addRow("Dataset", picker)
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.addItems([f"yolo{version}{size}.yaml" for version in (12, 11)
+                             for size in "nsmlx"])
+        self.model.setToolTip("Use a model YAML to train from scratch or enter a trusted .pt path.")
+        form.addRow("Base model", self.model)
+        self.device = QComboBox()
+        self.device.addItem("Auto", "auto")
+        self.device.addItem("CPU", "cpu")
+        form.addRow("Device", self.device)
+
+        def number(label, default, low, high, step=1):
+            control = QSpinBox()
+            control.setRange(low, high)
+            control.setValue(default)
+            control.setSingleStep(step)
+            form.addRow(label, control)
+            return control
+
+        self.epochs = number("Epochs", 50, 1, 10000)
+        self.batch = number("Batch size", 2, 1, 4096)
+        self.size = number("Image size", 640, 32, 8192, 32)
+        self.workers = number("Workers", 0, 0, 64)
+        self.patience = number("Patience", 20, 0, 10000)
+        self.patience.setToolTip("Stop after this many epochs without improvement. Zero disables early stopping.")
+        self.monitor = monitor = QVBoxLayout()
+        body.addLayout(monitor, 3)
+        plots = QHBoxLayout()
+        self.plots = [Plot("Box loss", theme.MUTED, 1), Plot("mAP50-95", theme.ACCENT, 2)]
+        for plot in self.plots:
+            plots.addWidget(plot)
+        monitor.addLayout(plots, 2)
+        log_header = QHBoxLayout()
+        log_header.addWidget(QLabel("Training log"), 1)
+        self.latest = QPushButton("Jump to latest")
+        self.latest.clicked.connect(self.jump_to_latest)
+        log_header.addWidget(self.latest)
+        monitor.addLayout(log_header)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.log.setMaximumBlockCount(10000)
+        monitor.addWidget(self.log, 3)
+        self.progress = QProgressBar()
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        footer = QHBoxLayout()
+        layout.addLayout(footer)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        footer.addWidget(self.status, 1)
+        self.folder = QPushButton("Open run folder")
+        self.folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.directory))))
+        self.folder.hide()
+        self.stop = QPushButton("Stop")
+        self.stop.clicked.connect(self.interrupt)
+        self.stop.setEnabled(False)
+        self.start = QPushButton("Start training")
+        self.start.setObjectName("primary")
+        self.start.clicked.connect(self.begin)
+        for button in (self.folder, self.stop, self.start):
+            footer.addWidget(button)
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self.refresh)
+        self.pending = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self.read_log)
+        self.process.finished.connect(self.finish)
+        self.process.errorOccurred.connect(self.error)
+        self.probe = QProcess(self)
+        self.probe.finished.connect(self.add_devices)
+        self.probed = False
+
+    def update_view(self):
+        expanded = self.expand.isChecked()
+        hidden = self.settings_toggle.isChecked()
+        self.monitor.setStretch(0, 0 if expanded else 2)
+        self.settings_toggle.setVisible(not expanded)
+        self.settings_toggle.setText(tr(self, "Show settings" if hidden else "Hide settings"))
+        self.expand.setText(tr(self, "Restore layout" if expanded else "Expand log"))
+        self.form.setVisible(not hidden and not expanded)
+        for plot in self.plots:
+            plot.setVisible(not expanded)
+
+    def add_devices(self):
+        try:
+            names = json.loads(bytes(self.probe.readAllStandardOutput()))
+        except ValueError:
+            self.device.setToolTip("GPU discovery failed. Check the PyTorch installation.")
+            return
+        for index, name in enumerate(names):
+            self.device.addItem(f"GPU {index}  {name}", str(index))
+        self.translate_device()
+
+    def translate_device(self):
+        label = "Auto (GPU 0)" if self.device.count() > 2 else "Auto (CPU)" if self.probed else "Auto"
+        self.device.setItemText(0, tr(self, label))
+        for plot in self.plots:
+            plot.update()
+
+    def load(self, project, exported=None):
+        if not self.probed:
+            self.probed = True
+            self.probe.start(sys.executable, ["-m", "app.core.train_worker", "--devices"])
+        if self.project != project:
+            self.expand.setChecked(False)
+            self.settings_toggle.setChecked(False)
+            self.project = project
+            self.last_export = self.directory = None
+            self.dataset.clear()
+            self.reset()
+        if exported and exported != self.last_export and exported.is_file():
+            self.last_export = exported
+            self.dataset.setText(str(exported))
+        elif not self.dataset.text():
+            try:
+                self.dataset.setText(str(latest_dataset(project) or ""))
+            except OSError as error:
+                say(self.status, str(error))
+        if not self.dataset.text():
+            say(self.status, "Export a YOLO dataset or choose a data.yaml file.")
+
+    def browse(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr(self, "Select dataset"), str(self.project.root),
+                                              "YOLO dataset (*.yaml *.yml)")
+        if path:
+            self.dataset.setText(path)
+            self.status.clear()
+
+    def reset(self):
+        self.log.clear()
+        self.folder.hide()
+        self.status.clear()
+        self.progress.resetFormat()
+        self.progress.setValue(0)
+        for plot in self.plots:
+            plot.samples = []
+            plot.update()
+
+    def begin(self):
+        if self.running:
+            return
+        try:
+            directory, args, env = training_command(
+                self.project, Path(self.dataset.text().strip()), self.model.currentText(),
+                self.epochs.value(), self.batch.value(), self.workers.value(),
+                self.device.currentData(), self.size.value(), self.patience.value())
+        except (ValueError, OSError) as error:
+            say(self.status, str(error))
+            return
+        self.reset()
+        self.decoder.reset()
+        self.pending = ""
+        self.settings_toggle.setChecked(True)
+        self.directory = directory
+        self.running, self.stopping = True, False
+        self.busy.emit(True)
+        self.form.setEnabled(False)
+        self.start.setEnabled(False)
+        self.stop.setEnabled(True)
+        say(self.status, "Preparing model and dataset...")
+        self.progress.setMaximum(self.epochs.value())
+        self.progress.setFormat(tr(self, "Epoch %v of %m"))
+        environment = QProcessEnvironment()
+        for key, value in env.items():
+            environment.insert(key, value)
+        self.process.setProcessEnvironment(environment)
+        self.timer.start()
+        self.process.start(args[0], args[1:])
+
+    def jump_to_latest(self):
+        bar = self.log.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.log.horizontalScrollBar().setValue(0)
+
+    def append_log(self, text):
+        vertical = self.log.verticalScrollBar()
+        horizontal = self.log.horizontalScrollBar()
+        x, y = horizontal.value(), vertical.value()
+        follow = y == vertical.maximum()
+        removed = max(0, self.log.blockCount() + text.count("\n") + 1
+                      - self.log.maximumBlockCount())
+        self.log.appendPlainText(text)
+        vertical.setValue(vertical.maximum() if follow else max(0, y - removed))
+        horizontal.setValue(x)
+
+    def read_log(self, final=False):
+        # Qt can split a line anywhere, including inside a UTF-8 character or color code.
+        data = bytes(self.process.readAllStandardOutput())
+        text = self.pending + self.decoder.decode(data, final=final)
+        lines = re.split(r"[\r\n]+", text)
+        self.pending = "" if final else lines.pop()
+        clean = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).rstrip() for line in lines]
+        output = "\n".join(line for line in clean if line)
+        if output:
+            self.append_log(output)
+
+    def refresh(self):
+        samples = metrics(self.directory)
+        if samples:
+            self.progress.setValue(samples[-1][0])
+            if self.running and not self.stopping:
+                say(self.status, "Training  /  {0}", self.directory.name)
+            for plot in self.plots:
+                plot.samples = samples
+                plot.update()
+
+    def interrupt(self):
+        if self.running:
+            self.stopping = True
+            self.stop.setEnabled(False)
+            say(self.status, "Stopping training...")
+            self.process.kill()
+
+    def error(self, reason):
+        if reason == QProcess.FailedToStart:
+            self.append_log(self.process.errorString())
+            self.finish(-1)
+
+    def finish(self, code):
+        self.timer.stop()
+        self.read_log(final=True)
+        self.running = False
+        self.refresh()
+        self.folder.setVisible(self.directory.is_dir())
+        best = self.directory / "weights" / "best.pt"
+        if self.stopping:
+            say(self.status, "Training stopped. Check the run folder for completed checkpoints.")
+        elif code == 0 and best.is_file():
+            say(self.status, "Best model saved to runs/{0}/weights/best.pt", self.directory.name)
+        else:
+            say(self.status, "Training failed. Check the training log.")
+        self.stop.setEnabled(False)
+        self.start.setEnabled(True)
+        self.form.setEnabled(True)
+        self.settings_toggle.setChecked(False)
+        self.busy.emit(False)

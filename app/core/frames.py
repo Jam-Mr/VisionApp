@@ -8,30 +8,38 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from app.core.tracks import ensure_tables, rebuild
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".tif"}
 
 
-def _store(project, frames, progress_cb, checkpoint, sampled):
+def _store(project, frames, progress_cb, checkpoint, sampled, source=None):
     directory = project.root / "images"
     created = []
     received = False
     try:
         with closing(sqlite3.connect(project.database)) as db, db:
-            seen = set()
-            for (filename,) in db.execute("SELECT filename FROM images"):
+            db.execute("PRAGMA foreign_keys=ON")
+            if source:
+                ensure_tables(db)
+            seen = {}
+            linked = False
+            for key, filename in db.execute("SELECT id,filename FROM images"):
                 checkpoint()
                 path = directory / filename
                 if Path(filename).name == filename and path.is_file() and not path.is_symlink():
-                    seen.add(hashlib.sha256(path.read_bytes()).digest())
-            for name, content, (height, width) in frames:
+                    seen[hashlib.sha256(path.read_bytes()).digest()] = (key, filename)
+            for name, content, (height, width), *indices in frames:
                 checkpoint()
                 sampled()
                 received = True
                 digest = hashlib.sha256(content).digest()
                 if digest in seen:
+                    key, filename = seen[digest]
+                    if source and filename == name:
+                        linked |= bool(db.execute("INSERT OR IGNORE INTO video_frames VALUES(?,?,?)",
+                                                  (key, source, indices[0])).rowcount)
                     continue
-                seen.add(digest)
                 target = directory / name
                 index = 1
                 while target.exists() or db.execute(
@@ -42,10 +50,18 @@ def _store(project, frames, progress_cb, checkpoint, sampled):
                 with target.open("xb") as stream:
                     created.append(target)
                     stream.write(content)
-                db.execute("INSERT INTO images(filename,width,height) VALUES(?,?,?)",
-                           (target.name, width, height))
+                key = db.execute("INSERT INTO images(filename,width,height) VALUES(?,?,?)",
+                                 (target.name, width, height)).lastrowid
+                seen[digest] = (key, target.name)
+                if source:
+                    db.execute("INSERT INTO video_frames VALUES(?,?,?)", (key, source, indices[0]))
+                    linked = True
                 if progress_cb:
                     progress_cb(len(created))
+            if linked:
+                for track, in db.execute("SELECT id FROM tracks WHERE source=?", (source,)).fetchall():
+                    checkpoint()
+                    rebuild(db, track)
             checkpoint()
             if not received:
                 raise ValueError("No readable frames or supported photos found")
@@ -75,8 +91,31 @@ def import_images(project, sources, progress_cb=None, *, checkpoint=lambda: None
     return _store(project, photos(), progress_cb, checkpoint, sampled)
 
 
-def extract(project, video, step=None, fps=None, progress_cb=None, *,
+def video_key(path):
+    path = Path(path)
+    stat = path.stat()
+    return f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def video_range(project, key, bounds=None):
+    """Read or save inclusive source indices without storing an external path."""
+    with closing(sqlite3.connect(project.database, timeout=0.2)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS video_ranges (
+            source TEXT PRIMARY KEY, trim_start INTEGER NOT NULL, trim_end INTEGER NOT NULL)""")
+        if bounds is not None:
+            db.execute("INSERT OR REPLACE INTO video_ranges VALUES (?, ?, ?)", (key, *bounds))
+        return db.execute("SELECT trim_start, trim_end FROM video_ranges WHERE source=?", (key,)).fetchone()
+
+
+def estimate_frames(rate, step, start, end):
+    interval = max(1, Fraction(str(rate)) * Fraction(str(step)))
+    return 1 + (end - start) // interval
+
+
+def extract(project, video, step=None, fps=None, progress_cb=None, *, start=0, end=None,
             checkpoint=lambda: None, sampled=lambda: None, position=None):
+    if start < 0 or (end is not None and end < start):
+        raise ValueError("Expected 0 <= start frame <= end frame")
     if step is not None and fps is not None:
         raise ValueError("Choose either step or fps")
     if step is not None and (not math.isfinite(step) or step <= 0):
@@ -99,24 +138,35 @@ def extract(project, video, step=None, fps=None, progress_cb=None, *,
             interval = Fraction(str(rate)) * Fraction(str(step))
         elif fps is not None:
             interval = Fraction(str(rate)) / Fraction(str(fps))
-        index = count = 0
-        while True:
+        count = 0
+        index = start
+        if start and (not capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+                      or capture.get(cv2.CAP_PROP_POS_FRAMES) != start):
+            raise ValueError(f"Cannot seek to frame {start}")
+        while end is None or index <= end:
             checkpoint()
             ok, frame = capture.read()
             if not ok:
+                if end is not None:
+                    raise ValueError(f"Video ended or failed to decode at frame {index}")
                 break
             if position:
-                position(index + 1)
+                position(index - start + 1)
             # First frame at or after each target time, without cumulative rounding.
-            if index * interval.denominator >= count * interval.numerator:
+            if (index - start) * interval.denominator >= count * interval.numerator:
                 ok, data = cv2.imencode(".jpg", frame)
                 if not ok:
                     raise ValueError(f"Cannot encode frame {index}")
-                yield f"{video.stem}_{index:06d}.jpg", data, frame.shape[:2]
+                yield f"{video.stem}_{index:06d}.jpg", data, frame.shape[:2], index
                 count += 1
             index += 1
 
     try:
-        return _store(project, frames(), progress_cb, checkpoint, sampled)
+        digest = hashlib.sha256()
+        with video.open("rb") as stream:
+            while block := stream.read(1024 * 1024):
+                checkpoint()
+                digest.update(block)
+        return _store(project, frames(), progress_cb, checkpoint, sampled, digest.hexdigest())
     finally:
         capture.release()

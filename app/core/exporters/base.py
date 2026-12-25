@@ -17,6 +17,8 @@ class Sample:
     width: int
     height: int
     boxes: list
+    source: str | None = None
+    pending: bool = False
 
     @property
     def filename(self):
@@ -34,7 +36,7 @@ class Dataset:
         return Counter(box[0] for item in self.samples for box in item.boxes)
 
     def selected(self, skip_empty):
-        return [s for s in self.samples if s.boxes or not skip_empty]
+        return [s for s in self.samples if not s.pending and (s.boxes or not skip_empty)]
 
 
 def inspect_dataset(project):
@@ -43,6 +45,12 @@ def inspect_dataset(project):
     folder = project.root / "images"
     with closing(sqlite3.connect(project.database)) as db:
         db.execute("BEGIN")
+        sources = {}
+        pending = set()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='suggestions'").fetchone():
+            pending = {row[0] for row in db.execute("SELECT DISTINCT image FROM suggestions")}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='video_frames'").fetchone():
+            sources = dict(db.execute("SELECT image,source FROM video_frames"))
         names = dict(db.execute("SELECT id,name FROM classes ORDER BY id"))
         indices = {key: i for i, key in enumerate(names)}
         for image, cls, *coords in db.execute(
@@ -56,7 +64,7 @@ def inspect_dataset(project):
             if Path(name).name != name or path.is_symlink():
                 raise ValueError(f"Invalid image path: {name}")
             annotations = boxes.pop(key, [])
-            item = Sample(key, path, w, h, annotations)
+            item = Sample(key, path, w, h, annotations, sources.get(key), key in pending)
             (samples if path.is_file() else missing).append(item)
     if boxes:
         raise ValueError("Annotations refer to unknown images")
@@ -80,6 +88,32 @@ def split_counts(total, val, test=0):
     return sizes
 
 
+def partition(items, val, test, seed, by_video=True):
+    targets = split_counts(len(items), val, test)
+    groups = {name: [] for name in targets}
+    units = defaultdict(list)
+    for item in items:
+        units[item.source if by_video and item.source else item.key].append(item)
+    if len(units) < len(groups):
+        raise ValueError("Add independent videos or photos, or disable grouping to allow overlapping sources.")
+    batches = list(units.values())
+    random.Random(seed).shuffle(batches)
+    if len(batches) == len(items):
+        ordered = [batch[0] for batch in batches]
+        offset = 0
+        for name, size in targets.items():
+            groups[name] = ordered[offset:offset + size]
+            offset += size
+        return groups
+    batches.sort(key=len, reverse=True)
+    for i, batch in enumerate(batches):
+        empty = [name for name, group in groups.items() if not group]
+        choices = empty if len(batches) - i == len(empty) else groups
+        name = max(choices, key=lambda k: targets[k] - len(groups[k]))
+        groups[name].extend(batch)
+    return groups
+
+
 def validate(item, decode):
     w, h = item.width, item.height
     for _, left, top, right, bottom in item.boxes:
@@ -99,7 +133,7 @@ class Exporter:
         self.seed = seed
 
     def export(self, project, out_dir, split=0.2, *, test=0, skip_empty=True,
-               decode=True, progress=None, checkpoint=None):
+               decode=True, progress=None, checkpoint=None, by_video=True):
         data = inspect_dataset(project)
         for item in data.missing:
             if item.boxes:
@@ -107,8 +141,7 @@ class Exporter:
         if not data.names or any(not name.strip() for name in data.names):
             raise ValueError("Create valid classes before exporting.")
         items = data.selected(skip_empty)
-        sizes = split_counts(len(items), split, test)
-        random.Random(self.seed).shuffle(items)
+        groups = partition(items, split, test, self.seed, by_video)
         target = Path(out_dir).absolute()
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Choose a new output folder. Already exists: {target}")
@@ -116,11 +149,9 @@ class Exporter:
         with TemporaryDirectory(dir=target.parent) as tmp:
             root = Path(tmp) / "dataset"
             root.mkdir()
-            groups = {}
             done = 0
-            for group, count in sizes.items():
-                groups[group] = items[done:done+count]
-                for item in groups[group]:
+            for group, samples in groups.items():
+                for item in samples:
                     if checkpoint:
                         checkpoint()
                     validate(item, decode)

@@ -1,4 +1,5 @@
 """Interactive bounding boxes in source image coordinates."""
+from app.gui import theme
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPen, QPainter
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
@@ -13,10 +14,12 @@ class Canvas(QGraphicsView):
         super().__init__()
         self.setScene(QGraphicsScene(self))
         self.setRenderHint(QPainter.SmoothPixmapTransform)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setBackgroundBrush(QColor("#0d121b"))
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setBackgroundBrush(QColor(theme.CANVAS))
         self.setMouseTracking(True)
         self.boxes = []
+        self.interpolated = set()
+        self.suggestions = {}
         self.classes = {}
         self.active = self.selection = self.drag = self.pan = None
         self.zoom = 0
@@ -41,11 +44,29 @@ class Canvas(QGraphicsView):
             self.fit()
 
     def wheelEvent(self, event):
-        level = max(0, min(16, self.zoom + (1 if event.angleDelta().y() > 0 else -1)))
-        self.scale(1.2 ** (level-self.zoom), 1.2 ** (level-self.zoom))
-        self.zoom = level
-        if not level:
-            self.fit()
+        delta = event.angleDelta().y()
+        if not delta:
+            event.accept()
+            return
+        if event.modifiers() & Qt.ControlModifier:
+            level = max(0, min(16, self.zoom + (1 if delta > 0 else -1)))
+            if level != self.zoom:
+                anchor = event.position().toPoint()
+                scene_anchor = self.mapToScene(anchor)
+                self.scale(1.2 ** (level-self.zoom), 1.2 ** (level-self.zoom))
+                mapped = self.mapFromScene(scene_anchor)
+                self.horizontalScrollBar().setValue(
+                    self.horizontalScrollBar().value() + mapped.x() - anchor.x())
+                self.verticalScrollBar().setValue(
+                    self.verticalScrollBar().value() + mapped.y() - anchor.y())
+                self.zoom = level
+            if not level:
+                self.fit()
+        else:
+            amount = max(24, self.viewport().height() // 8)
+            bar = self.horizontalScrollBar() if event.modifiers() & Qt.ShiftModifier else self.verticalScrollBar()
+            bar.setValue(bar.value() - (amount if delta > 0 else -amount))
+        event.accept()
 
     @staticmethod
     def rect(box):
@@ -82,9 +103,13 @@ class Canvas(QGraphicsView):
             visible.append(self.preview)
         for box in visible:
             key, cls = box[:2]
-            name, color = self.classes.get(cls, ("?", "#ffffff"))
+            name, color = self.classes.get(cls, ("?", theme.TEXT))
             rect = self.rect(box)
-            painter.setPen(QPen(QColor(color), 2 / scale))
+            style = Qt.DashLine if key in self.interpolated else Qt.SolidLine
+            if key in self.suggestions:
+                label, score = self.suggestions[key]
+                name, color, style = f"{label} {score:.0%}", theme.ACCENT, Qt.DashDotLine
+            painter.setPen(QPen(QColor(color), 2 / scale, style))
             painter.drawRect(rect)
             if key == self.selection or self.drag and box == self.preview:
                 for point in self.corners(rect):
@@ -97,7 +122,7 @@ class Canvas(QGraphicsView):
             painter.scale(1/scale, 1/scale)
             width = painter.fontMetrics().horizontalAdvance(name) + 14
             label = QRectF(0, -22 if rect.top()*scale > 22 else 0, width, 22)
-            painter.fillRect(label, QColor("#172234"))
+            painter.fillRect(label, QColor(theme.PANEL))
             painter.setPen(Qt.white)
             painter.drawText(label, Qt.AlignCenter, name)
             painter.restore()

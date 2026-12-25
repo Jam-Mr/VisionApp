@@ -47,6 +47,146 @@ def test_extract_cli(project, video):
     assert rows(project) == [(f"test_{i:06d}.jpg", 80, 40) for i in (0, 10, 20)]
 
 
+def test_trim_cli(project, video):
+    original = video.read_bytes()
+    assert main(["extract", str(project.root), str(video), "--step", "0.25",
+                 "--start-frame", "4", "--end-frame", "12"]) == 0
+    assert rows(project) == [(f"test_{i:06d}.jpg", 80, 40) for i in (4, 7, 9, 12)]
+    assert video.read_bytes() == original
+
+
+def test_tracks(project, video):
+    from app.core.tracks import context, TrackCommand
+    from app.core.collection import delete_images
+
+    extract(project, video, step=0.25)
+    store = Editor(project)
+    cls = store.set_class(None, "car", None)
+    images, _ = store.images()
+    a, b, c, d, e = [row[0] for row in images[:5]]
+
+    def link(image, x, track=None):
+        box = store.change(image, None, (None, cls, x, 0, x + 8, 10))
+        op = TrackCommand(track, box, box)
+        op.apply(store, image)
+        return op
+
+    start = link(a, 0)
+    track = start.track
+    end = link(e, 20, track)
+    assert context(store, b)[0] == 3
+    assert store.boxes(b)[0][2] == 6
+    assert store.boxes(d)[0][2] == 16
+    end.apply(store, e, True)
+    assert not store.boxes(b) and store.boxes(e) == [end.old]
+    end.apply(store, e)
+    old, = store.boxes(c)
+    edit = TrackCommand(track, old, (*old[:2], 15, 0, 23, 10), "edit")
+    edit.apply(store, c)
+    assert context(store, c)[1][0][-1] == "keyframe"
+    assert store.boxes(b)[0][2] == 9
+    edit.apply(store, c, True)
+    assert store.boxes(c) == [old]
+    outside = TrackCommand(track, None, None, "outside")
+    outside.apply(store, c)
+    assert store.boxes(b)[0][2] == 0
+    assert not store.boxes(c) and not store.boxes(d) and store.boxes(e)
+    outside.apply(store, c, True)
+    assert store.boxes(b)[0][2] == 6
+    extract(project, video, start=1, end=1)
+    assert store.boxes(store.images()[0][1][0])[0][2] == 2
+    delete_images(store, [e])
+    assert not store.boxes(b)
+    project.validate()
+
+
+def test_grouped_split(project, video):
+    from app.core.exporters.base import inspect_dataset, partition
+    from dataclasses import replace
+
+    extract(project, video, step=0.25)
+    frames = inspect_dataset(project).samples
+    assert len({s.source for s in frames}) == 1 and frames[0].source
+    with pytest.raises(ValueError, match="independent"):
+        partition(frames, 0.2, 0, 42)
+    items = frames + [replace(s, key=s.key + 100, source="second") for s in frames[:3]]
+    groups = partition(items, 0.2, 0, 42)
+    assert groups == partition(items, 0.2, 0, 42)
+    assert groups["train"] == frames and groups["val"] == items[-3:]
+
+
+def test_link_video_gui(project, video, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app.gui.main_window import Window
+    app = QApplication.instance() or QApplication([])
+    extract(project, video, step=1)
+    window = Window()
+    try:
+        window.open_project(project.root)
+        window.save_class(None, "car", None)
+        for x in (0, 20):
+            if x:
+                window.navigate(2)
+            window.edit(None, (None, window.canvas.active, x, 0, x + 8, 10))
+            window.keyframe.click()
+        window.navigate(-1)
+        box, = window.canvas.boxes
+        assert box[2] == 10 and box[0] in window.canvas.interpolated
+        window.edit(box, (*box[:2], 12, 0, 20, 10))
+        assert not window.canvas.interpolated
+        window.undo()
+        assert window.canvas.interpolated
+        window.redo()
+        assert window.canvas.boxes[0][2] == 12
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("start,end", [(-1, 2), (5, 4), (19, 23)])
+def test_invalid_trim_rolls_back(project, video, start, end):
+    with pytest.raises(ValueError):
+        extract(project, video, start=start, end=end)
+    assert not rows(project)
+    assert not list((project.root / "images").iterdir())
+
+
+def test_trim_preview(project, video, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app.gui.stage1_collect import Preview, ImportJob
+
+    app = QApplication.instance() or QApplication([])
+    preview = Preview()
+    try:
+        preview.load(video, project)
+        preview.step.setValue(0.2)
+        preview.slider.setValue(4)
+        preview.mark_in.click()
+        preview.slider.setValue(8)
+        preview.mark_out.click()
+        assert "3 frames" in preview.summary.text()
+        preview.toggle()
+        assert preview.slider.value() == 4
+        for _ in range(4):
+            preview.advance()
+        assert not preview.timer.isActive() and preview.slider.value() == 8
+        preview.load(video, Project.open(project.root))
+        assert preview.slider.bounds == (4, 8)
+        assert preview.slider.value() == 4
+        preview.mark_out.click()
+        assert "1 frame" in preview.summary.text()
+        job = ImportJob(project, [video], preview.step.value(), 1, preview.slider.bounds)
+        job.start()
+        assert job.wait(5000)
+        assert rows(project) == [("test_000004.jpg", 80, 40)]
+        preview.full.click()
+        assert preview.slider.bounds == (0, 20)
+    finally:
+        preview.reset()
+        preview.close()
+
+
 @pytest.mark.parametrize("seconds,indices", [
     ("0.1", range(21)), ("0.25", [0, 3, 5, 8, 10, 13, 15, 18, 20]),
     ("0.01", range(21)), ("10", [0]),
@@ -106,7 +246,7 @@ def test_export(project, video):
     paths = []
     for directory in ("one", "two"):
         root = project.root / "datasets" / directory
-        config = YoloExporter().export(project, root)
+        config = YoloExporter().export(project, root, by_video=False)
         assert 'names: ["box"]' in config.read_text()
         labels = sorted(root.glob("labels/*/*.txt"))
         assert len(labels) == 2

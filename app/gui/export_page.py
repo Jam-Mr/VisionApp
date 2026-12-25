@@ -2,6 +2,8 @@
 import sqlite3
 from pathlib import Path
 
+from app.gui import theme
+from app.gui.i18n import tr, say, quantity
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
@@ -9,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.exporters import EXPORTERS
-from app.core.exporters.base import inspect_dataset, split_counts
+from app.core.exporters.base import inspect_dataset, partition
 
 
 class ExportJob(QThread):
@@ -52,23 +54,27 @@ class ExportPage(QWidget):
         self.project = self.data = self.job = None
         self.last_yaml = None
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(8)
         title = QLabel("Dataset export")
-        title.setObjectName("brand")
+        title.setObjectName("title")
         layout.addWidget(title)
         self.summary = QLabel()
         layout.addWidget(self.summary)
         self.warning = QLabel()
-        self.warning.setStyleSheet("color:#ffcb7c")
+        self.warning.setObjectName("warning")
         self.warning.setWordWrap(True)
         self.warning.setTextFormat(Qt.PlainText)
         layout.addWidget(self.warning)
         self.form = QWidget()
+        self.form.setObjectName("panel")
         layout.addWidget(self.form, 1)
         grid = QGridLayout(self.form)
-        grid.setContentsMargins(0, 12, 0, 12)
-        grid.setSpacing(14)
+        grid.setContentsMargins(16, 16, 16, 16)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(8)
         grid.setRowStretch(7, 1)
-        grid.addWidget(QLabel("Class distribution   /   boxes"), 0, 0)
+        grid.addWidget(QLabel("Boxes by class"), 0, 0)
         self.classes = QListWidget()
         grid.addWidget(self.classes, 1, 0, 7, 1)
         grid.setColumnStretch(0, 3)
@@ -105,14 +111,19 @@ class ExportPage(QWidget):
         self.decode.setChecked(True)
         grid.addWidget(self.skip, 5, 1, 1, 3)
         grid.addWidget(self.decode, 6, 1, 1, 3)
+        self.by_video = QCheckBox(tr(self, "Keep frames from each video together"))
+        self.by_video.setChecked(True)
+        self.by_video.toggled.connect(self.update_counts)
+        self.seed.valueChanged.connect(self.update_counts)
+        grid.addWidget(self.by_video, 7, 1, 1, 3)
         self.validation = QLabel()
         self.validation.setWordWrap(True)
         self.validation.setAlignment(Qt.AlignTop)
-        self.validation.setStyleSheet("color:#70dfc6")
-        grid.addWidget(self.validation, 7, 1, 1, 3)
+        self.validation.setObjectName("hint")
+        grid.addWidget(self.validation, 8, 1, 1, 3)
         grid.addWidget(QLabel("New output folder"), 8, 0)
         self.path = QLineEdit()
-        self.path.setStyleSheet("padding:8px; background:#101826")
+        self.path.setObjectName("path")
         self.path.textChanged.connect(self.update_counts)
         grid.addWidget(self.path, 9, 0, 1, 3)
         browse = QPushButton("Browse")
@@ -153,17 +164,31 @@ class ExportPage(QWidget):
             self.warning.setText(str(exc))
             self.update_counts()
             return
+        self.describe()
+
+    def describe(self):
+        if not self.data:
+            return
+        self.classes.clear()
         counts = self.data.counts
         for idx, name in enumerate(self.data.names):
-            self.classes.addItem(f"[{idx}]   {name}   |   {counts[idx]} boxes")
+            boxes = quantity(self, counts[idx], "{0} box", "{0} boxes")
+            self.classes.addItem(f"[{idx}]   {name}   |   {boxes}")
         total = len(self.data.samples)
-        labeled = len(self.data.selected(True))
-        self.summary.setText(f"{total} images   |   {labeled} annotated   |   "
-                             f"{total-labeled} unannotated   |   {sum(counts.values())} boxes"
-                             f"   |   {len(self.data.names)} " + ("class" if len(self.data.names) == 1 else "classes"))
+        labeled = sum(bool(s.boxes) for s in self.data.samples)
+        pending = sum(s.pending for s in self.data.samples)
+        self.summary.setText("   |   ".join((
+            quantity(self, total, "{0} image", "{0} images"),
+            tr(self, "{0} annotated", labeled), tr(self, "{0} unannotated", total-labeled),
+            quantity(self, sum(counts.values()), "{0} box", "{0} boxes"),
+            quantity(self, len(self.data.names), "{0} class", "{0} classes"))))
+        warnings = []
         if self.data.missing:
-            self.warning.setText(f"{len(self.data.missing)} image files missing. "
-                                 "Missing unlabeled files are excluded.")
+            warnings.append(tr(self, "{0} image files missing. Missing unlabeled files are excluded.", len(self.data.missing)))
+        if pending:
+            warnings.append(quantity(self, pending, "{0} image awaiting review is excluded.",
+                                     "{0} images awaiting review are excluded."))
+        self.warning.setText(" ".join(warnings))
         self.update_counts()
 
     def default_path(self):
@@ -180,7 +205,7 @@ class ExportPage(QWidget):
         self.path.setText(str(target))
 
     def browse(self):
-        folder = QFileDialog.getExistingDirectory(self, "Choose parent folder", str(self.project.root))
+        folder = QFileDialog.getExistingDirectory(self, tr(self, "Choose parent folder"), str(self.project.root))
         if folder:
             self.suggest(Path(folder))
 
@@ -189,37 +214,43 @@ class ExportPage(QWidget):
         for label in self.counts:
             label.clear()
         self.validation.clear()
-        self.validation.setStyleSheet("color:#ffcb7c")
+        self.validation.setObjectName("warning")
+        self.validation.style().polish(self.validation)
         if not self.data:
             return
         train, val, test = [control.value() for control in self.parts]
         try:
             if train + val + test != 100:
-                raise ValueError(f"Total is {train+val+test}%. Set the total to 100%.")
+                raise ValueError(tr(self, "Total is {0}%. Set the total to 100%.", train+val+test))
             missing = next((s for s in self.data.missing if s.boxes), None)
             if missing:
-                raise ValueError(f"Restore missing annotated image: {missing.path.name}")
+                raise ValueError(tr(self, "Restore missing annotated image: {0}", missing.path.name))
+            if not self.data.names and any(s.pending for s in self.data.samples):
+                raise ValueError("Review suggestions in Annotation before exporting.")
             if not self.data.names:
                 raise ValueError("Add a class in Annotation first.")
-            total = len(self.data.selected(self.skip.isChecked()))
-            sizes = split_counts(total, val/100, test/100)
+            items = self.data.selected(self.skip.isChecked())
+            total = len(items)
+            groups = partition(items, val/100, test/100, self.seed.value(), self.by_video.isChecked())
             for label, group in zip(self.counts, ("train", "val", "test")):
-                n = sizes.get(group, 0)
-                label.setText(f"{n} image" if n == 1 else f"{n} images")
+                n = len(groups.get(group, ()))
+                label.setText(tr(self, "{0} image" if n == 1 else "{0} images", n))
             if not self.path.text().strip() or Path(self.path.text()).exists():
                 raise ValueError("Choose a new output directory.")
         except (ValueError, OSError) as exc:
-            self.validation.setText(str(exc))
+            self.validation.setText(tr(self, str(exc)))
             return
-        self.validation.setStyleSheet("color:#70dfc6")
-        self.validation.setText(f"{total} images selected")
+        self.validation.setObjectName("hint")
+        self.validation.style().polish(self.validation)
+        self.validation.setText(quantity(self, total, "{0} image selected", "{0} images selected"))
         self.run.setEnabled(self.job is None)
 
     def start(self):
         if self.job or not self.run.isEnabled():
             return
         options = dict(split=self.parts[1].value()/100, test=self.parts[2].value()/100,
-                       skip_empty=self.skip.isChecked(), decode=self.decode.isChecked())
+                       skip_empty=self.skip.isChecked(), decode=self.decode.isChecked(),
+                       by_video=self.by_video.isChecked())
         self.job = ExportJob(self.project, Path(self.path.text()), self.fmt.currentData(),
                              self.seed.value(), options)
         self.form.setEnabled(False)
@@ -228,7 +259,7 @@ class ExportPage(QWidget):
         self.cancel.setEnabled(True)
         self.busy.emit(True)
         self.progress.setValue(0)
-        self.status.setText("Checking and exporting images...")
+        say(self.status, "Checking and exporting images...")
         self.job.progress.connect(self.progress.setValue)
         self.job.finished.connect(self.finish)
         self.job.start()
@@ -237,14 +268,19 @@ class ExportPage(QWidget):
         if self.job:
             self.job.requestInterruption()
             self.cancel.setEnabled(False)
-            self.status.setText("Cancelling...")
+            say(self.status, "Cancelling...")
 
     def finish(self):
         job = self.job
         self.job = None
         self.form.setEnabled(True)
         self.cancel.hide()
-        self.status.setText(job.message)
+        if job.result:
+            say(self.status, "Exported to {0}", job.target)
+        elif job.isInterruptionRequested() or job.message.startswith("Export cancelled"):
+            say(self.status, "Export cancelled. No dataset was published.")
+        else:
+            say(self.status, "Export failed: {0}", job.message.removeprefix("Export failed: "))
         if job.result:
             self.progress.setValue(100)
             if self.fmt.currentData() == "yolo":

@@ -1,6 +1,7 @@
 """Project gallery queries and reversible file staging during deletion."""
 from tempfile import mkdtemp
 from pathlib import Path
+from app.core.tracks import rebuild
 
 
 def gallery(store):
@@ -20,7 +21,9 @@ def delete_images(store, ids):
     try:
         with store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            affected = set()
             for key in set(ids):
+                affected.update(t for t, in db.execute("SELECT track FROM track_points WHERE image=?", (key,)))
                 row = db.execute("SELECT filename FROM images WHERE id=?", (key,)).fetchone()
                 if not row or Path(row[0]).name != row[0]:
                     raise ValueError("Image record changed or invalid")
@@ -31,6 +34,8 @@ def delete_images(store, ids):
                 source.rename(staged)
                 moved.append((staged, source))
                 db.execute("DELETE FROM images WHERE id=?", (key,))
+            for track in affected:
+                rebuild(db, track)
     except BaseException:
         for staged, source in moved:
             staged.rename(source)

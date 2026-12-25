@@ -29,10 +29,26 @@ app.main starts Workspace with Collection and Annotation pages. QThread workers 
 
 CLI and desktop use app.core.exporters for seeded image splits, box validation and staged output. Missing annotated images block export. Existing folders are protected. YOLO produces Ultralytics data.yaml and normalized labels, COCO writes per-split JSON and Pascal VOC writes XML with JPEGs. ExportPage.last_yaml holds the latest successful YOLO config for the active project in this session.
 
+## Phase 6 training
+
+TrainingPage uses QProcess with the same core training command as the CLI. Model imports and CUDA discovery stay outside Qt. Each run writes under runs/train-<timestamp> so progress, results.csv and best.pt belong to a single job. Auto selects GPU 0 when available. YOLO12n YAML trains from scratch by default, with YOLO11 and custom models available. The UI prefers the session export, falls back to the latest data.yaml under datasets/ and accepts a manual path. Stop ends the process immediately, so interrupted runs may be incomplete.
+
+## Phase 7 local detection
+
+The desktop uses core.detector.preview_frames on a QThread. OpenCV handles file playback, camera capture and RTSP with FFmpeg timeouts. The worker publishes the latest frame only so display lag cannot create an unbounded queue. It uses the same model loader and newest-checkpoint selection as the CLI. The UI reports per-frame counts, processed FPS and class labels. ROS2 remains separate.
+
+## FFmpeg video editing (planned)
+
+Collection now supports non-destructive frame trimming and extraction through OpenCV. Further video editing is a separate proposal.
+
 ## Remaining roadmap
 
-CLI verification, editor refinement, training UI, detection UI, ROS2 integration, then packaging, documentation and benchmarks. Verify YOLO12n availability before training and keep YOLO11n as a fallback.
+Verify optional ROS2 output on Ubuntu, then proceed with packaging, documentation and benchmarks. FFmpeg editing is planned separately.
 
 ## Acceptance
 
 Demonstrate video or photo input through trained-model detection in the desktop app. Verify both ROS2 topics on a compatible host. Compare preparation time and manual steps against the CVAT and scripts workflow.
+
+## Desktop design
+
+The project launcher precedes Collection when no project is open. Shared Qt styling in app/gui/theme.py keeps the workspace graphite so image and class colors stand out. Teal marks primary actions and viewfinder corners mark selected thumbnails.

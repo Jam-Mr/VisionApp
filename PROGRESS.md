@@ -45,8 +45,52 @@ Classes retains YOLO IDs. Boxes now numbers instances per class and photo. Teste
 
 User confirmed collection works. Added Export page, per-class statistics, seeded train/validation/test splits, background validation, cancellation and CLI support for YOLO, COCO and Pascal VOC. All three GUI exports succeeded on project data in temporary folders. Project image counts vary as annotation continues. No existing dataset was overwritten. Automated tests check format contents, coordinates, shared splits, refresh, cancellation and error paths. External COCO/VOC importers and Ubuntu are untested.
 
+## Desktop redesign
+
+Verified origin Jam-Mr/VisionApp and the initial Codex co-author credit at 29286ed. Added the project launcher, shared graphite theme, thumbnail selection marks and shorter editor guidance. Checked Windows renders of the launcher and all three pages with synthetic images. All 32 tests passed with temporary Python 3.11.9 and PySide6 Essentials 6.11.1. Ubuntu and interactive high-DPI use remain unverified.
+
+## Control refinement
+
+Added larger side-by-side spin buttons, dropdown arrows and explicit checked and unchecked indicators. Verified the Windows export preview and all 33 tests, including clicks on arrow edges and checkbox labels.
+
+## Startup
+
+The desktop app remembers the last successfully opened or created folder using per-user Qt settings. Explicit paths take priority. Missing or invalid saved projects return to the launcher. All 34 tests passed, including session restoration with isolated settings.
+
+## Planned Collection update
+
+Add FFmpeg video editing. Trimming and range selection are proposals. Scope and scheduling are open.
+
+## Phase 6 | Training GUI implemented
+
+Added dataset discovery, model and device selection, parameter controls, live log, loss and mAP50-95 charts, Stop and run folder access. The local Windows launcher uses portable Python 3.11.9 with PyTorch 2.7.1+cu118, torchvision 0.22.1+cu118 and Ultralytics 8.3.205. Dependency check clean. All 37 tests passed.
+
+Verified fresh label caching and two YOLO12n epochs through the desktop on an RTX 3070 with 10 synthetic images, 96 px, batch 2 and zero workers. Both chart points and best.pt verified. Headless CLI inference processed one image with the saved model. Zero mAP on this synthetic check. A separate run stopped after epoch one. Real-world accuracy, multiple loader workers and Ubuntu remain unverified.
+
+## Training log layout
+
+Settings collapse during training. Expand log hides charts while keeping progress and Stop visible. Verified the Windows layout with long YOLO output and 37 passing tests.
+
+## Phase 7 | Local detection and console scrolling
+
+The training log keeps 10,000 lines and preserves scroll position during updates. Jump to latest resumes following. Verified mouse-wheel scrolling on Windows during simulated output.
+
+Added Detection with checkpoint selection, local video, camera and RTSP inputs, thresholds, Start and Stop, expandable preview and per-frame statistics. All 40 tests passed. A real YOLO12n checkpoint processed 24 synthetic video frames with zero objects at default confidence. A separate run with confidence set to zero verified rendering and Stop at frame four. These checks do not measure accuracy. Camera and RTSP were tested with mocks only.
+
+Detection now distinguishes video playback with zero predictions from failure to decode a source. Verified with a 24-frame test clip and all 41 tests. User video playback remains unverified.
+
+## Video trimming
+
+Collection and CLI support inclusive frame ranges with OpenCV. The preview remembers markers per project, estimates sampled frames and stops at Out. Verified with synthetic MP4 clips, including one-frame ranges, source preservation and rollback on early EOF.
+
+## Tracks and workflow review
+
+Added source-indexed video tracks, interpolation, outside markers and reversible edits. Export groups video frames by default. Desktop inference now runs in a spawned worker. All 60 tests passed. An untrained YOLO11 model processed one synthetic frame in the worker without loading torch in the parent. This checks isolation only.
+
+## Appearance, localization and assisted annotation
+
+Added persistent Graphite and Light themes, English and Kazakh controls, an annotation timeline, separate Boxes and Classes tabs and reviewable model suggestions. The CLI and desktop share the same prediction path. Pending review is stored in SQLite and excluded from training exports.
+
 ## Next
 
-Publication to Jam-Mr/VisionApp is pending. The workspace blocked Git index writes and GitHub connectivity. Credit Codex as a co-author on the initial commit. Verify the remote before reporting success.
-
-Verify fresh label caching on unrestricted Windows, real data and the preview window. Camera and RTSP remain untested. Next phase is the Training GUI. Offer the most recent YOLO data.yaml and a manual file picker. Recheck the environment on a different machine.
+Phase 8 adds optional ROS2 publishing to Detection and the CLI. All 50 Windows tests passed including simulated publishers, pipe transport and error reporting. Verify real ROS2 topics with the observer and image viewer on Ubuntu. Verify camera, RTSP and real-data accuracy separately. FFmpeg editing remains on the Collection roadmap.

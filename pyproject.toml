@@ -25,5 +25,8 @@ diploma-vision = "app.cli:main"
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.gui" = ["icons/*.svg", "icons/*.ico"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
