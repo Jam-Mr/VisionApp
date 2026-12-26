@@ -1,11 +1,15 @@
 """Desktop training controls. Torch and Ultralytics stay in child processes."""
 import codecs
+from collections import deque
+from time import monotonic
 import json
 from pathlib import Path
 import re
+import sqlite3
 import sys
 
 from app.gui import theme
+from app.gui.disabled_help import explain
 from app.gui.i18n import tr, say
 from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
@@ -14,7 +18,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from app.core.trainer import latest_dataset, metrics, training_command
+from app.core.trainer import latest_dataset, metrics, run_file, saved_results, saved_runs, training_command
+from app.core.revisions import is_stale
 
 
 class Plot(QWidget):
@@ -22,6 +27,7 @@ class Plot(QWidget):
         super().__init__()
         self.caption, self.color, self.column = caption, QColor(color), column
         self.samples = []
+        self.empty_caption = "Waiting for first epoch"
         self.setMinimumSize(180, 126)
 
     def paintEvent(self, event):
@@ -32,7 +38,7 @@ class Plot(QWidget):
             painter.setPen(QColor(text))
             painter.drawText(12, 22, tr(self, self.caption))
             if not self.samples:
-                painter.drawText(self.rect(), Qt.AlignCenter, tr(self, "Waiting for first epoch"))
+                painter.drawText(self.rect(), Qt.AlignCenter, tr(self, self.empty_caption))
                 return
             values = [row[self.column] for row in self.samples]
             ceiling = max(max(values), 0.001) if self.column == 1 else 1
@@ -68,6 +74,8 @@ class TrainingPage(QWidget):
     def __init__(self):
         super().__init__()
         self.project = self.directory = self.last_export = None
+        self.stop_file = None
+        self.epoch_times = deque(maxlen=6)
         self.running = self.stopping = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -82,9 +90,20 @@ class TrainingPage(QWidget):
         self.expand = QPushButton("Expand log")
         self.expand.setCheckable(True)
         self.expand.toggled.connect(self.update_view)
+        self.history = QComboBox()
+        self.history.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.history.setMinimumContentsLength(24)
+        self.history.currentIndexChanged.connect(self.review_run)
+        self.history.hide()
+        header.addWidget(self.history)
         header.addWidget(self.settings_toggle)
         header.addWidget(self.expand)
         layout.addLayout(header)
+        self.dataset_warning = QLabel()
+        self.dataset_warning.setWordWrap(True)
+        self.dataset_warning.setObjectName("warning")
+        self.dataset_warning.hide()
+        layout.addWidget(self.dataset_warning)
         body = QHBoxLayout()
         body.setSpacing(20)
         layout.addLayout(body, 1)
@@ -97,6 +116,7 @@ class TrainingPage(QWidget):
         self.dataset = QLineEdit()
         self.dataset.setPlaceholderText("Select data.yaml")
         self.dataset.textChanged.connect(self.dataset.setToolTip)
+        self.dataset.editingFinished.connect(self.check_dataset)
         picker = QHBoxLayout()
         picker.addWidget(self.dataset, 1)
         browse = QPushButton("Browse")
@@ -105,7 +125,7 @@ class TrainingPage(QWidget):
         form.addRow("Dataset", picker)
         self.model = QComboBox()
         self.model.setEditable(True)
-        self.model.addItems([f"yolo{version}{size}.yaml" for version in (12, 11)
+        self.model.addItems([f"yolo{version}{size}.yaml" for version in (11, 12)
                              for size in "nsmlx"])
         self.model.setToolTip("Use a model YAML to train from scratch or enter a trusted .pt path.")
         form.addRow("Base model", self.model)
@@ -136,12 +156,18 @@ class TrainingPage(QWidget):
             plots.addWidget(plot)
         monitor.addLayout(plots, 2)
         log_header = QHBoxLayout()
-        log_header.addWidget(QLabel("Training log"), 1)
+        self.log_title = QLabel("Training log")
+        log_header.addWidget(self.log_title, 1)
         self.latest = QPushButton("Jump to latest")
         self.latest.clicked.connect(self.jump_to_latest)
         log_header.addWidget(self.latest)
         monitor.addLayout(log_header)
         self.log = QPlainTextEdit()
+        self.follow_log = True
+        self.updating_log = False
+        bar = self.log.verticalScrollBar()
+        bar.valueChanged.connect(self.scroll_changed)
+        bar.rangeChanged.connect(self.follow_bottom)
         self.log.setReadOnly(True)
         self.log.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.log.setMaximumBlockCount(10000)
@@ -159,13 +185,17 @@ class TrainingPage(QWidget):
         self.folder = QPushButton("Open run folder")
         self.folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.directory))))
         self.folder.hide()
+        self.use_model = QPushButton("Use in Detection")
+        self.use_model.hide()
         self.stop = QPushButton("Stop")
         self.stop.clicked.connect(self.interrupt)
+        explain(self.stop, "Start training first.")
+        explain(self.form, "Wait for training to finish or stop it.")
         self.stop.setEnabled(False)
         self.start = QPushButton("Start training")
         self.start.setObjectName("primary")
         self.start.clicked.connect(self.begin)
-        for button in (self.folder, self.stop, self.start):
+        for button in (self.folder, self.use_model, self.stop, self.start):
             footer.addWidget(button)
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
@@ -179,7 +209,9 @@ class TrainingPage(QWidget):
         self.process.errorOccurred.connect(self.error)
         self.probe = QProcess(self)
         self.probe.finished.connect(self.add_devices)
+        self.probe.errorOccurred.connect(self.probe_error)
         self.probed = False
+        self.devices_ready = False
 
     def update_view(self):
         expanded = self.expand.isChecked()
@@ -195,24 +227,35 @@ class TrainingPage(QWidget):
     def add_devices(self):
         try:
             names = json.loads(bytes(self.probe.readAllStandardOutput()))
+            if not isinstance(names, list):
+                raise ValueError
         except ValueError:
-            self.device.setToolTip("GPU discovery failed. Check the PyTorch installation.")
+            self.probe_error()
             return
         for index, name in enumerate(names):
             self.device.addItem(f"GPU {index}  {name}", str(index))
+        self.devices_ready = True
         self.translate_device()
 
+    def probe_error(self, *_):
+        self.device.setToolTip(tr(self, "GPU discovery failed. Check the PyTorch installation."))
+
     def translate_device(self):
-        label = "Auto (GPU 0)" if self.device.count() > 2 else "Auto (CPU)" if self.probed else "Auto"
+        if self.progress.property("savedEpochs"):
+            self.progress.setFormat(tr(self, "Last recorded epoch %v of %m"))
+        label = "Auto (GPU 0)" if self.device.count() > 2 else "Auto (CPU)" if self.devices_ready else "Auto"
         self.device.setItemText(0, tr(self, label))
         for plot in self.plots:
             plot.update()
 
     def load(self, project, exported=None):
+        if self.running:
+            return
+        changed = self.project != project
         if not self.probed:
             self.probed = True
             self.probe.start(sys.executable, ["-m", "app.core.train_worker", "--devices"])
-        if self.project != project:
+        if changed:
             self.expand.setChecked(False)
             self.settings_toggle.setChecked(False)
             self.project = project
@@ -222,34 +265,101 @@ class TrainingPage(QWidget):
         if exported and exported != self.last_export and exported.is_file():
             self.last_export = exported
             self.dataset.setText(str(exported))
+            self.status.clear()
         elif not self.dataset.text():
             try:
                 self.dataset.setText(str(latest_dataset(project) or ""))
             except OSError as error:
                 say(self.status, str(error))
-        if not self.dataset.text():
+        if not self.dataset.text() and self.directory is None:
             say(self.status, "Export a YOLO dataset or choose a data.yaml file.")
+        self.check_dataset()
+        if changed:
+            self.populate_history()
+            if self.history.count():
+                self.review_run(0)
+
+    def populate_history(self, current=None):
+        self.history.blockSignals(True)
+        self.history.clear()
+        for directory in saved_runs(self.project):
+            self.history.addItem(directory.name, directory)
+        self.history.setCurrentIndex(self.history.findData(current) if current else 0)
+        self.history.blockSignals(False)
+        self.history.setVisible(self.history.count() > 0)
+
+    def review_run(self, index):
+        if self.running or index < 0:
+            return
+        self.reset()
+        self.directory = self.history.itemData(index)
+        target, samples = saved_results(self.directory)
+        self.folder.show()
+        self.use_model.setVisible(bool(run_file(self.directory, "weights/best.pt")))
+        say(self.status, "Previous run {0} · Exit status unknown. Console output was not saved.",
+            self.directory.name)
+        self.progress.setVisible(bool(samples and target and target >= samples[-1][0]))
+        for plot in self.plots:
+            plot.empty_caption = "No saved metrics"
+            plot.samples = [row[:3] for row in samples]
+            plot.update()
+        if not samples:
+            say(self.log_title, "Previous run · No readable epoch metrics")
+            return
+        epoch = samples[-1][0]
+        self.progress.setMaximum(max(epoch, target or epoch))
+        self.progress.setValue(epoch)
+        self.progress.setProperty("savedEpochs", True)
+        self.progress.setFormat(tr(self, "Last recorded epoch %v of %m"))
+        rows = []
+        for epoch, *values in samples:
+            fields = ["—" if value is None else f"{value:.5f}" for value in values]
+            rows.append(f"{epoch}\t" + "\t".join(fields))
+        self.append_log("\n".join(rows))
+        self.log_title.setWordWrap(True)
+        say(self.log_title, "Previous run · Epoch / Box loss / mAP50-95 / Precision / Recall / mAP50")
+
+    def check_dataset(self):
+        try:
+            stale = self.project and is_stale(self.project, self.dataset.text().strip())
+        except (ValueError, OSError, sqlite3.Error):
+            say(self.dataset_warning, "Cannot verify the dataset version. Check the export folder.")
+            self.dataset_warning.show()
+            return
+        self.dataset_warning.setVisible(bool(stale))
+        if stale:
+            say(self.dataset_warning, "Project data changed since export. Export again to train on the latest edits.")
 
     def browse(self):
         path, _ = QFileDialog.getOpenFileName(self, tr(self, "Select dataset"), str(self.project.root),
-                                              "YOLO dataset (*.yaml *.yml)")
+                                              tr(self, "YOLO dataset (*.yaml *.yml)"))
         if path:
             self.dataset.setText(path)
             self.status.clear()
+            self.check_dataset()
 
     def reset(self):
+        self.follow_log = True
         self.log.clear()
+        say(self.log_title, "Training log")
+        self.progress.show()
+        self.progress.setMaximum(100)
         self.folder.hide()
+        self.use_model.hide()
         self.status.clear()
+        self.epoch_times.clear()
+        self.progress.setProperty("savedEpochs", False)
         self.progress.resetFormat()
         self.progress.setValue(0)
         for plot in self.plots:
+            plot.empty_caption = "Waiting for first epoch"
             plot.samples = []
             plot.update()
 
     def begin(self):
         if self.running:
             return
+        self.check_dataset()
         try:
             directory, args, env = training_command(
                 self.project, Path(self.dataset.text().strip()), self.model.currentText(),
@@ -259,13 +369,16 @@ class TrainingPage(QWidget):
             say(self.status, str(error))
             return
         self.reset()
+        self.history.hide()
         self.decoder.reset()
         self.pending = ""
         self.settings_toggle.setChecked(True)
         self.directory = directory
+        self.stop_file = Path(env["VISION_STOP_FILE"]) if env.get("VISION_STOP_FILE") else None
         self.running, self.stopping = True, False
         self.busy.emit(True)
         self.form.setEnabled(False)
+        explain(self.start, "Wait for training to finish or stop it.")
         self.start.setEnabled(False)
         self.stop.setEnabled(True)
         say(self.status, "Preparing model and dataset...")
@@ -278,7 +391,18 @@ class TrainingPage(QWidget):
         self.timer.start()
         self.process.start(args[0], args[1:])
 
+    def scroll_changed(self, value):
+        if not self.updating_log:
+            self.follow_log = value == self.log.verticalScrollBar().maximum()
+
+    def follow_bottom(self):
+        # Layout changes can move the bottom even without new output.
+        if self.follow_log and not self.updating_log:
+            bar = self.log.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
     def jump_to_latest(self):
+        self.follow_log = True
         bar = self.log.verticalScrollBar()
         bar.setValue(bar.maximum())
         self.log.horizontalScrollBar().setValue(0)
@@ -287,12 +411,13 @@ class TrainingPage(QWidget):
         vertical = self.log.verticalScrollBar()
         horizontal = self.log.horizontalScrollBar()
         x, y = horizontal.value(), vertical.value()
-        follow = y == vertical.maximum()
+        self.updating_log = True
         removed = max(0, self.log.blockCount() + text.count("\n") + 1
                       - self.log.maximumBlockCount())
         self.log.appendPlainText(text)
-        vertical.setValue(vertical.maximum() if follow else max(0, y - removed))
+        vertical.setValue(vertical.maximum() if self.follow_log else max(0, y - removed))
         horizontal.setValue(x)
+        self.updating_log = False
 
     def read_log(self, final=False):
         # Qt can split a line anywhere, including inside a UTF-8 character or color code.
@@ -301,26 +426,62 @@ class TrainingPage(QWidget):
         lines = re.split(r"[\r\n]+", text)
         self.pending = "" if final else lines.pop()
         clean = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).rstrip() for line in lines]
-        output = "\n".join(line for line in clean if line)
+        previous = self.log.document().lastBlock().text()
+        kept = []
+        for line in clean:
+            if not line or (line == previous and re.search(r"100%\s*[|━]", line)):
+                continue
+            kept.append(line)
+            previous = line
+        output = "\n".join(kept)
         if output:
             self.append_log(output)
+
+    def update_remaining(self, epoch):
+        # Measure completed intervals only, excluding startup and repeated CSV polls.
+        now = monotonic()
+        if not self.epoch_times or epoch > self.epoch_times[-1][0]:
+            self.epoch_times.append((epoch, now))
+        first, start = self.epoch_times[0]
+        last, end = self.epoch_times[-1]
+        if last >= self.progress.maximum():
+            say(self.status, "Finishing training...")
+        elif last - first < 2:
+            say(self.status, "Training  /  {0} · Estimating time remaining...", self.directory.name)
+        else:
+            seconds = (end - start) / (last - first) * (self.progress.maximum() - last)
+            minutes, seconds = divmod(max(1, round(seconds - (now - end))), 60)
+            say(self.status, "Training  /  {0} · About {1} min {2} s remaining",
+                self.directory.name, minutes, seconds)
 
     def refresh(self):
         samples = metrics(self.directory)
         if samples:
             self.progress.setValue(samples[-1][0])
             if self.running and not self.stopping:
-                say(self.status, "Training  /  {0}", self.directory.name)
+                self.update_remaining(samples[-1][0])
             for plot in self.plots:
                 plot.samples = samples
                 plot.update()
 
     def interrupt(self):
-        if self.running:
+        if not self.running:
+            return
+        if not self.stopping and self.stop_file:
             self.stopping = True
-            self.stop.setEnabled(False)
-            say(self.status, "Stopping training...")
-            self.process.kill()
+            self.stop.setText(tr(self, "Force stop"))
+            try:
+                self.stop_file.touch()
+            except OSError as exc:
+                say(self.status, "Could not request a safe stop. {0}", str(exc))
+                return
+            say(self.status, "Stopping after this epoch. Force stop may discard progress.")
+            return
+        self.stopping = True
+        explain(self.stop, "Stopping training...")
+        self.stop.setEnabled(False)
+        say(self.status, "Stopping training...")
+        self.process.kill()
 
     def error(self, reason):
         if reason == QProcess.FailedToStart:
@@ -331,17 +492,27 @@ class TrainingPage(QWidget):
         self.timer.stop()
         self.read_log(final=True)
         self.running = False
+        if self.stop_file:
+            try:
+                self.stop_file.unlink(missing_ok=True)
+            except OSError as exc:
+                self.append_log(str(exc))
+            self.stop_file = None
         self.refresh()
         self.folder.setVisible(self.directory.is_dir())
         best = self.directory / "weights" / "best.pt"
+        self.use_model.setVisible(best.is_file() and code == 0)
         if self.stopping:
             say(self.status, "Training stopped. Check the run folder for completed checkpoints.")
         elif code == 0 and best.is_file():
             say(self.status, "Best model saved to runs/{0}/weights/best.pt", self.directory.name)
         else:
             say(self.status, "Training failed. Check the training log.")
+        explain(self.stop, "Start training first.")
         self.stop.setEnabled(False)
+        self.stop.setText(tr(self, "Stop"))
         self.start.setEnabled(True)
         self.form.setEnabled(True)
         self.settings_toggle.setChecked(False)
+        self.populate_history(self.directory)
         self.busy.emit(False)

@@ -1,9 +1,25 @@
-"""Live English and Kazakh text bindings. User data stays outside the catalog."""
+"""Live English, Kazakh and Russian text bindings. User data stays outside the catalog."""
 from PySide6.QtWidgets import QAbstractButton, QLabel, QLineEdit, QWidget
+
+from app.gui.russian import RU
+
+
+RU_COUNTS = {
+    "{0} images": ("изображение", "изображения", "изображений"),
+    "{0} boxes": ("рамка", "рамки", "рамок"),
+    "{0} classes": ("класс", "класса", "классов"),
+    "{0} frames": ("кадр", "кадра", "кадров"),
+}
 
 
 def tr(widget, source, *values):
-    text = KK.get(source, source) if widget.window().property("uiLanguage") == "kk" else source
+    language = widget.window().property("uiLanguage")
+    if language == "ru" and source in RU_COUNTS and values:
+        n = int(values[0])
+        form = 2 if 11 <= n % 100 <= 14 else 0 if n % 10 == 1 else 1 if 2 <= n % 10 <= 4 else 2
+        return f"{n} {RU_COUNTS[source][form]}"
+    catalog = CATALOGS.get(language, {})
+    text = catalog.get(source, source)
     return text.format(*values) if values else text
 
 
@@ -30,7 +46,7 @@ class Bindings:
             self.add(widget, widget.toolTip(), widget.setToolTip)
 
     def add(self, widget, source, setter):
-        if source in KK:
+        if source in KK or source in RU:
             self.entries.append((widget, source, setter))
 
     def apply(self):
@@ -40,6 +56,131 @@ class Bindings:
 
 
 KK = {
+    "Wait for the import to finish or cancel it.": "Импорт аяқталғанша күтіңіз немесе оны тоқтатыңыз.",
+    "Select one or more images in the gallery.": "Галереядан бір немесе бірнеше сурет таңдаңыз.",
+    "Move to or before the Out marker to set In.": "Басталуын белгілеу үшін аяқталу кадрына немесе одан бұрынғы кадрға өтіңіз.",
+    "Move to or after the In marker to set Out.": "Аяқталуын белгілеу үшін бастапқы кадрға немесе одан кейінгі кадрға өтіңіз.",
+    "No edits to undo on this frame.": "Бұл кадрда болдырмайтын өзгеріс жоқ.",
+    "Undo an edit on this frame first.": "Алдымен осы кадрдағы өзгерісті болдырмаңыз.",
+    "Already at the first frame.": "Бұл бірінші кадр.",
+    "Already at the last frame.": "Бұл соңғы кадр.",
+    "Add or select a class first.": "Алдымен санат қосыңыз немесе таңдаңыз.",
+    "Accept the suggestion first or select an existing box.": "Алдымен ұсынысты қабылдаңыз немесе бар жақтауды таңдаңыз.",
+    "Select a box on this frame.": "Осы кадрдағы жақтауды таңдаңыз.",
+    "Use Reject to remove a suggestion.": "Ұсынысты жою үшін оны қабылдамаңыз.",
+    "Track boxes cannot be reclassified individually.": "Тректегі жеке жақтаудың санатын өзгертуге болмайды. Трекке кірмейтін жақтауды таңдаңыз.",
+    "Add another class first.": "Алдымен тағы бір санат қосыңыз.",
+    "Select an existing track or set a keyframe first.": "Бар тректі таңдаңыз немесе алдымен тірек кадрды белгілеңіз.",
+    "Start training first.": "Алдымен оқытуды бастаңыз.",
+    "Wait for training to finish or stop it.": "Оқыту аяқталғанша күтіңіз немесе оны тоқтатыңыз.",
+    "Wait for export to finish or cancel it.": "Экспорт аяқталғанша күтіңіз немесе оны тоқтатыңыз.",
+    "Wait for auto-annotation to finish or cancel it.": "Автобелгілеу аяқталғанша күтіңіз немесе оны тоқтатыңыз.",
+    "ROS2 not found. Set up ROS2 and restart Vision Studio.": "ROS2 табылмады. ROS2 жүйесін баптап, Vision Studio бағдарламасын қайта іске қосыңыз.",
+    "Start detection first.": "Алдымен анықтауды бастаңыз.",
+    "Stop detection before changing settings.": "Баптауларды өзгертпес бұрын анықтауды тоқтатыңыз.",
+    "Detection is already running. Stop it before restarting.": "Анықтау жүріп жатыр. Қайта бастау үшін алдымен оны тоқтатыңыз.",
+
+    "Search only project classes": "Тек жоба санаттарын іздеу",
+    "English prompt": "Ағылшынша сипаттама",
+    "YOLOE uses short English descriptions best. Prompts are saved for this project. Class names stay unchanged.": "YOLOE үшін қысқа ағылшынша сипаттамалар тиімді. Олар жобада сақталады. Санат атаулары өзгермейді.",
+    "Add a project class before searching.": "Алдымен жобаға санат қосыңыз.",
+    "Enter a different nonempty prompt for each class.": "Әр санатқа бірегей сипаттама енгізіңіз. Бос қалдырмаңыз.",
+    "Place yoloe-26m-seg.pt and mobileclip2_b.ts in AutoAnnotationModels.": "yoloe-26m-seg.pt және mobileclip2_b.ts файлдарын AutoAnnotationModels қалтасына салыңыз.",
+    "Class changed. Reject this suggestion and search again.": "Санат өзгерді. Ұсынысты қабылдамай, іздеуді қайталаңыз.",
+    "Text prompts · YOLOE-26 and Apple MobileCLIP 2": "Мәтіндік сипаттамалар · YOLOE-26 және Apple MobileCLIP 2",
+    "Shorten the class prompts.": "Санат сипаттамаларын қысқартыңыз.",
+    "Install the Ultralytics CLIP tokenizer as described in README.": "README нұсқаулығына сәйкес Ultralytics CLIP токенизаторын орнатыңыз.",
+
+    "Available models": "Қолжетімді модельдер",
+    "Third-party models and credits": "Сыртқы модельдер және авторлары",
+    "Optional auto-annotation": "Қосымша автобелгілеу",
+    "Experimental prompt-free model · Ultralytics 8.4.260. Review every suggestion.": "Нұсқаусыз жұмыс істейтін тәжірибелік модель · Ultralytics 8.4.260. Әр ұсынысты тексеріңіз.",
+    "Experimental YOLOE model. Even high-confidence labels can be wrong. Check each box and class before accepting.": "YOLOE тәжірибелік моделі. Сенімділік жоғары болса да, санат қате болуы мүмкін. Қабылдамас бұрын әр жақтау мен санатты тексеріңіз.",
+    "Original YOLOE research": "YOLOE бастапқы зерттеуінің авторлары",
+    "YOLO26 paper": "YOLO26 мақаласының авторлары",
+    "Implementation and checkpoint publisher": "Модель кодын және салмақтарын жариялаған ұйым",
+    "License options": "Лицензия түрлері",
+    "Third-party models and libraries have separate terms. Check your obligations before distribution.": "Сыртқы модельдер мен кітапханалардың лицензиялық шарттары бөлек. Таратпас бұрын міндеттемелеріңізді тексеріңіз.",
+
+    "Project name": "Жоба атауы",
+    "Parent folder": "Негізгі қалта",
+    "New project folder": "Жаңа жобаның қалтасы",
+    "Create": "Жасау",
+    "Enter a project name.": "Жоба атауын енгізіңіз.",
+    "Choose a valid folder name without reserved names, paths or trailing dots.": "Қалта атауына жолды немесе жүйелік атауды енгізбеңіз және соңына нүкте қоймаңыз.",
+    "Choose an existing parent folder using its full path.": "Бар негізгі қалтаның толық жолын көрсетіңіз.",
+    "This name is already in use. Choose another name or location.": "Бұл атау қолданыста. Басқа атау немесе қалта таңдаңыз.",
+    "Cannot write to this folder. Choose another location.": "Бұл қалтаға жазу мүмкін емес. Басқа қалтаны таңдаңыз.",
+    "Wait for the current task to finish.": "Ағымдағы тапсырманың аяқталуын күтіңіз.",
+    "Could not create the project. {0}": "Жоба жасау мүмкін болмады. {0}",
+
+    "Use a trained model to suggest boxes for review.": "Үйретілген модель арқылы тексеруге арналған жақтауларды ұсыну.",
+    "Choose a trained .pt model. Only unlabeled images are scanned. Images awaiting review are excluded from export.": "Үйретілген .pt моделін таңдаңыз. Тек белгіленбеген суреттер өңделеді. Тексеруді күткен суреттер экспортқа кірмейді.",
+    "All unlabeled images ({0})": "Барлық белгіленбеген суреттер ({0})",
+    "Current image only": "Тек ағымдағы сурет",
+    "Current image skipped: it has annotations, tracks or suggestions.": "Ағымдағы суретте белгілеулер, тректер немесе ұсыныстар бар, сондықтан ол өткізіледі.",
+    "Scope": "Суреттер",
+    "No unlabeled images available.": "Белгіленбеген суреттер жоқ.",
+    "Project model": "Жоба моделі",
+
+    "Automatic color from the first box you draw. Override it under Classes.":
+        "Түс қолмен салған алғашқы жақтаудан алынады. Оны «Санаттар» бөлімінде өзгертуге болады.",
+    "Video frame": "Бейне кадры",
+    "Annotation frame": "Белгілеу кадры",
+    "Yes": "Иә", "No": "Жоқ",
+    "YOLO dataset (*.yaml *.yml)": "YOLO деректер жиыны (*.yaml *.yml)",
+    "YOLO weights (*.pt)": "YOLO салмақтары (*.pt)",
+    "Video (*.mp4 *.avi *.mov *.mkv *.webm *.m4v);;All files (*)": "Бейне (*.mp4 *.avi *.mov *.mkv *.webm *.m4v);;Барлық файлдар (*)",
+    "Video (*.mp4 *.avi *.mov *.mkv *.webm *.m4v)": "Бейне (*.mp4 *.avi *.mov *.mkv *.webm *.m4v)",
+    "Images (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff)": "Суреттер (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff)",
+    "About": "Бағдарлама туралы", "College": "Колледж", "Region": "Өңір",
+    "Logo unavailable": "Логотип жоқ", "Ubuntu": "Ubuntu",
+    "No saved metrics": "Сақталған көрсеткіштер жоқ",
+    "Previous run {0} · Exit status unknown. Console output was not saved.":
+        "Алдыңғы оқыту {0} · Аяқталу күйі белгісіз. Консоль мәтіні сақталмаған.",
+    "Previous run · No readable epoch metrics": "Алдыңғы оқыту · Оқылатын дәуір көрсеткіштері жоқ",
+    "Last recorded epoch %v of %m": "Соңғы жазылған дәуір %v / %m",
+    "Previous run · Epoch / Box loss / mAP50-95 / Precision / Recall / mAP50":
+        "Алдыңғы оқыту · Дәуір / Жақтау қатесі / mAP50-95 / Дәлдік / Толықтық / mAP50",
+    "Finishing training...": "Оқыту аяқталуда…",
+    "Training  /  {0} · Estimating time remaining...": "Оқыту  /  {0} · Қалған уақыт есептелуде…",
+    "Training  /  {0} · About {1} min {2} s remaining": "Оқыту  /  {0} · Шамамен {1} мин {2} с қалды",
+    "Lower IoU suppresses duplicate boxes more aggressively but may hide genuinely overlapping objects.":
+        "IoU мәнін азайту қайталанатын жақтауларды көбірек жояды, бірақ шын мәнінде қабаттасатын нысандарды да жасыруы мүмкін.",
+    "Some filenames look like video frames without source links. Grouping only protects linked sources. Re-extract the same video with matching settings to try to restore links, or use independent videos.":
+        "Кейбір файл атаулары бейнемен байланысы жоқ кадрларға ұқсайды. Топтау тек байланысы бар деректерге қолданылады. "
+        "Байланыстарды қалпына келтіру үшін сол бейнеден бірдей баптаулармен кадрларды қайта шығарып көріңіз немесе тәуелсіз бейнелерді пайдаланыңыз.",
+    "New folder name in {0}": "{0} ішіндегі жаңа қалтаның атауы",
+    "Enter an unused folder name without a path.": "Жолды көрсетпей, бос қалта атауын енгізіңіз.",
+    "Frames from the same video may cross splits and inflate scores.":
+        "Бір бейненің кадрлары әртүрлі жиындарға түсіп, бағаларды жасанды түрде көтеруі мүмкін.",
+    "Very small datasets or a single validation image make metrics unreliable.":
+        "Деректер өте аз болса немесе тексеру үшін бір ғана сурет қолданылса, көрсеткіштер сенімсіз болады.",
+    "Cannot determine video frame position.": "Бейне кадрының орнын анықтау мүмкін емес.",
+    "Open recent": "Соңғылар",
+    "Next unannotated": "Келесі белгіленбеген сурет",
+    "The last project could not be opened. Choose its folder or another project.":
+        "Соңғы жобаны ашу мүмкін болмады. Оның қалтасын немесе басқа жобаны таңдаңыз.",
+    "Use in Detection": "Анықтауда пайдалану",
+    "Force stop": "Мәжбүрлеп тоқтату",
+    "GPU discovery failed. Check the PyTorch installation.": "GPU анықталмады. PyTorch орнатылуын тексеріңіз.",
+    "Stopping after this epoch. Force stop may discard progress.":
+        "Осы дәуірден кейін тоқтайды. Мәжбүрлеп тоқтатсаңыз, соңғы өзгерістер жоғалуы мүмкін.",
+    "Could not request a safe stop. {0}": "Қауіпсіз тоқтату мүмкін болмады. {0}",
+    "Missing from training: {0}": "Оқыту жиынында жоқ: {0}",
+    "Missing from validation: {0}": "Тексеру жиынында жоқ: {0}",
+    "Cannot verify the dataset version. Check the export folder.":
+        "Деректер нұсқасын тексеру мүмкін емес. Экспорт қалтасын тексеріңіз.",
+    "Project data changed since export. Export again to train on the latest edits.":
+        "Экспорттан кейін жоба өзгерді. Соңғы өзгерістермен оқыту үшін қайта экспорттаңыз.",
+    "Change class": "Санатты өзгерту",
+    "A class with this name already exists.": "Мұндай атауы бар санат бұрыннан бар.",
+    "Cannot read this image. Restore the original file or choose another frame.":
+        "Суретті оқу мүмкін емес. Бастапқы файлды қалпына келтіріңіз немесе басқа кадрды таңдаңыз.",
+    "Added {0} images  ·  {1} duplicates  ·  {2} unreadable ({3})":
+        "{0} сурет қосылды  ·  {1} қайталанады  ·  {2} оқылмады ({3})",
+    "Class changed elsewhere. Reopen the project.": "Санат басқа жерде өзгертілді. Жобаны қайта ашыңыз.",
+    "Image changed elsewhere. Reopen the project.": "Сурет басқа жерде өзгертілді. Жобаны қайта ашыңыз.",
     "Graphite": "Графит", "Light": "Ашық", "Theme": "Тақырып", "Language": "Тіл",
     "Minimize": "Жиыру", "Maximize": "Үлкейту", "Restore": "Қалпына келтіру", "Close": "Жабу",
     "Collection": "Жинақ", "Annotation": "Белгілеу", "Export": "Экспорт",
@@ -47,8 +188,8 @@ KK = {
     "New project": "Жаңа жоба", "Open project": "Жобаны ашу", "Project": "Жоба",
     "Create a new project folder": "Жаңа жоба қалтасын жасау",
     "Open project folder": "Жоба қалтасын ашу",
-    "Label frames, train a model and detect objects\nin live video":
-        "Кадрларды белгілеп, модельді оқытыңыз.\nБейнеден нысандарды анықтаңыз.",
+    "Label images, train a model and detect objects in live video.":
+        "Суреттерді белгілеп, модельді оқытыңыз. Тікелей бейнеден нысандарды анықтаңыз.",
     "Import photos or extract video frames": "Суреттерді қосу немесе бейнеден кадр алу",
     "Draw boxes and assign classes": "Нысандарды қоршап, санат тағайындау",
     "Split and save a training dataset": "Деректерді бөліп, оқытуға дайындау",
@@ -221,3 +362,5 @@ KK = {
     "Total is {0}%. Set the total to 100%.": "Қосындысы {0}%. Қосындыны 100%-ға жеткізіңіз.",
     "Restore missing annotated image: {0}": "Жоғалған белгіленген суретті қалпына келтіріңіз: {0}",
 }
+
+CATALOGS = {"kk": KK, "ru": RU}

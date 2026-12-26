@@ -101,6 +101,51 @@ def test_sizes():
             split_counts(*args)
 
 
+def test_versioned_export_detects_edits_and_survives_move(project, tmp_path):
+    from app.core.editor import Editor
+    from app.core.revisions import MANIFEST, is_stale
+
+    output = project.root / "datasets" / "snapshot"
+    config = EXPORTERS["yolo"](seed=19).export(project, output)
+    info = json.loads((output / MANIFEST).read_text())
+    assert info["seed"] == 19 and info["counts"] == {"train": 4, "val": 1}
+    assert not is_stale(project, config)
+    store = Editor(project)
+    key, name, _ = store.classes()[0]
+    store.set_class(key, name, "#aabbcc")
+    assert not is_stale(project, config)
+    with pytest.raises(ValueError):
+        store.change(1, None, (None, key, 0, 0, 99, 99))
+    assert not is_stale(project, config)
+    annotate(project, "1.png", name, (1, 1, 12, 12))
+    moved = Project.open(project.root.rename(tmp_path / "renamed"))
+    old = moved.root / "datasets/snapshot/data.yaml"
+    assert is_stale(moved, old)
+    fresh = EXPORTERS["yolo"]().export(moved, moved.root / "datasets/new")
+    assert not is_stale(moved, fresh)
+    assert not is_stale(moved, tmp_path / "external/data.yaml")
+
+
+def test_training_warns_on_old_export_and_missing_classes(project):
+    app = QApplication.instance() or QApplication([])
+    window = Workspace()
+    window.training.probed = True
+    try:
+        window.open_project(project.root)
+        EXPORTERS["yolo"]().export(project, project.root / "datasets/old")
+        window.store.set_class(None, "other", None)
+        window.show_training()
+        assert not window.training.dataset_warning.isHidden()
+        window.show_export()
+        assert "Missing from training: other" in window.export_page.warning.text()
+        assert "Missing from validation: other" in window.export_page.warning.text()
+        window.export_page.last_yaml = EXPORTERS["yolo"]().export(project, project.root / "datasets/new")
+        window.show_training()
+        assert window.training.dataset_warning.isHidden()
+    finally:
+        window.close()
+
+
 def test_gui_export(project):
     app = QApplication.instance() or QApplication([])
     workspace = Workspace()

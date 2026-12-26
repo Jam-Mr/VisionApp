@@ -12,6 +12,65 @@ from app.core.project import Project
 from app.gui.main_window import Window
 
 
+def test_reclassify_resize_and_missing_frame(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    app = QApplication.instance() or QApplication([])
+    project = Project.create(tmp_path / "sample")
+    for i in range(2):
+        path = tmp_path / f"{i}.png"
+        assert cv2.imwrite(str(path), np.full((240, 320, 3), i, np.uint8))
+        import_images(project, [path])
+    window = Window()
+    try:
+        window.show()
+        window.open_project(project.root)
+        window.save_class(None, "cart", None)
+        window.save_class(None, "crate", None)
+        app.processEvents()
+        canvas = window.canvas
+        window.edit(None, (None, canvas.active, 20, 20, 120, 120))
+        original = canvas.boxes[0]
+        assert window.undo_button.isEnabled() and not window.redo_button.isEnabled()
+        monkeypatch.setattr(QInputDialog, "getItem", lambda *args: ("cart", True))
+        window.change_class.click()
+        assert canvas.boxes[0][1] != original[1] and canvas.boxes[0][2:] == original[2:]
+        window.undo_button.click()
+        assert canvas.boxes == [original] and window.redo_button.isEnabled()
+        assert len(canvas.handles(canvas.rect(original))) == 8
+        start = canvas.mapFromScene(QPointF(70, 120))
+        end = canvas.mapFromScene(QPointF(70, 160))
+        QTest.mousePress(canvas.viewport(), Qt.LeftButton, pos=start)
+        QTest.mouseMove(canvas.viewport(), end)
+        QTest.mouseRelease(canvas.viewport(), Qt.LeftButton, pos=end)
+        assert canvas.boxes[0][:5] == original[:5] and abs(canvas.boxes[0][5]-160) < 1
+        assert not window.redo_button.isEnabled()
+        (project.image_dir / "1.png").unlink()
+        window.forward.click()
+        assert not canvas.isEnabled() and not window.undo_button.isEnabled()
+        assert canvas.scene().items()[0].pixmap().isNull()
+        window.previous.click()
+        assert canvas.isEnabled() and len(canvas.boxes) == 1
+    finally:
+        window.close()
+
+
+def test_editor_and_thumbnail_apply_exif_rotation(tmp_path):
+    from PIL import Image
+    from app.gui.stage1_collect import read_photo
+
+    app = QApplication.instance() or QApplication([])
+    source = tmp_path / "rotated.jpg"
+    image = Image.new("RGB", (60, 40), "red")
+    image.paste("blue", (0, 20, 60, 40))
+    exif = image.getexif()
+    exif[274] = 3
+    image.save(source, exif=exif)
+    for small in (False, True):
+        decoded = read_photo(source, small)
+        assert decoded.pixelColor(4, 4).blue() > 220
+
+
 def test_editor(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     project = Project.create(tmp_path / "sample")

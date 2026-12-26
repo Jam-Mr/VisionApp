@@ -15,3 +15,9 @@ projects/
 **/annotations.db*
 .idea/
 .vscode/
+
+# Local workspaces, downloaded encoders, and desktop metadata
+/Machine/
+/AutoAnnotationModels/*.ts
+/.agents/
+desktop.ini

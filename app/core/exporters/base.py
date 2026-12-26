@@ -1,13 +1,16 @@
 """Shared snapshot, split allocation and staged dataset publication."""
 import math
+import json
 import random
 import shutil
-import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from app.core.project import image_path
+from app.core.revisions import MANIFEST, ensure_revisions, revision
 
 
 @dataclass
@@ -30,10 +33,11 @@ class Dataset:
     names: list
     samples: list
     missing: list
+    revision: tuple | None = None
 
     @property
     def counts(self):
-        return Counter(box[0] for item in self.samples for box in item.boxes)
+        return Counter(box[0] for item in self.samples if not item.pending for box in item.boxes)
 
     def selected(self, skip_empty):
         return [s for s in self.samples if not s.pending and (s.boxes or not skip_empty)]
@@ -42,9 +46,10 @@ class Dataset:
 def inspect_dataset(project):
     samples, missing = [], []
     boxes = defaultdict(list)
-    folder = project.root / "images"
-    with closing(sqlite3.connect(project.database)) as db:
+    folder = project.image_dir
+    with closing(project.connect()) as db:
         db.execute("BEGIN")
+        version = revision(db)
         sources = {}
         pending = set()
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='suggestions'").fetchone():
@@ -60,15 +65,24 @@ def inspect_dataset(project):
                 raise ValueError(f"Unknown class for image {image}")
             boxes[image].append((indices[cls], *coords))
         for key, name, w, h in db.execute("SELECT id,filename,width,height FROM images ORDER BY id"):
-            path = folder / name
-            if Path(name).name != name or path.is_symlink():
-                raise ValueError(f"Invalid image path: {name}")
+            path = image_path(folder, name)
             annotations = boxes.pop(key, [])
             item = Sample(key, path, w, h, annotations, sources.get(key), key in pending)
             (samples if path.is_file() else missing).append(item)
     if boxes:
         raise ValueError("Annotations refer to unknown images")
-    return Dataset(list(names.values()), samples, missing)
+    return Dataset(list(names.values()), samples, missing, version)
+
+
+def missing_classes(groups, names):
+    """List classes that a split cannot train or evaluate."""
+    missing = {}
+    for group in ("train", "val"):
+        present = {box[0] for item in groups[group] for box in item.boxes}
+        absent = [name for index, name in enumerate(names) if index not in present]
+        if absent:
+            missing[group] = absent
+    return missing
 
 
 def split_counts(total, val, test=0):
@@ -134,6 +148,7 @@ class Exporter:
 
     def export(self, project, out_dir, split=0.2, *, test=0, skip_empty=True,
                decode=True, progress=None, checkpoint=None, by_video=True):
+        ensure_revisions(project)
         data = inspect_dataset(project)
         for item in data.missing:
             if item.boxes:
@@ -160,6 +175,13 @@ class Exporter:
                     if progress:
                         progress(done, len(items))
             result = self.finish(root, groups, data.names)
+            project_id, number = data.revision
+            manifest = dict(project_id=project_id, revision=number, seed=self.seed,
+                            by_video=by_video, skip_empty=skip_empty, val=split, test=test,
+                            counts={name: len(group) for name, group in groups.items()},
+                            missing_classes=missing_classes(groups, data.names))
+            (root / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                                         encoding="utf-8")
             if checkpoint:
                 checkpoint()
             root.rename(target)

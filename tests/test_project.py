@@ -63,6 +63,9 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(ProjectError):
             Project.open(self.path)
         self.assertFalse(self.project.database.exists())
+        with self.assertRaises(sqlite3.OperationalError):
+            self.project.connect()
+        self.assertFalse(self.project.database.exists())
 
     def test_broken_database(self):
         self.project.database.write_bytes(b"corrupt database contents")

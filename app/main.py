@@ -1,5 +1,6 @@
 """Launch the desktop collection and annotation workspace."""
 
+import os
 import sys
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
@@ -15,7 +16,10 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Vision Studio")
     app.setWindowIcon(app_icon())
-    window = Workspace(settings=QSettings("Vision Studio", "Vision Studio"))
+    # Allow isolated desktop QA without opening the user's last project.
+    ini = os.environ.get("VISION_STUDIO_SETTINGS_INI")
+    settings = QSettings(ini, QSettings.IniFormat) if ini else QSettings("Vision Studio", "Vision Studio")
+    window = Workspace(settings=settings)
     window.startup(sys.argv[1] if len(sys.argv) > 1 else None)
     window.show()
     return app.exec()

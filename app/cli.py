@@ -16,7 +16,9 @@ def pipeline(args):
                                    start=args.start_frame, end=args.end_frame), "frames")
     elif args.command == "import":
         from app.core.frames import import_images
-        print("Imported", import_images(project, args.sources), "images")
+        def report_unreadable(path, error):
+            print(f"Skipped {path.name} ({error})", file=sys.stderr)
+        print("Imported", import_images(project, args.sources, on_unreadable=report_unreadable), "images")
     elif args.command == "annotate":
         from app.core.annotations import annotate
         print("Annotation", annotate(project, args.image, args.label, args.box))
@@ -24,7 +26,8 @@ def pipeline(args):
         from app.core.auto_annotate import generate
         def report(done, total, added):
             print("PROGRESS", done, total, added, flush=True)
-        total, added = generate(project, args.weights, args.conf, report)
+        total, added = generate(project, args.weights, args.conf, report, iou=args.iou, image_id=args.image_id,
+                                project_classes=args.project_classes, prompts=args.prompt)
         print("RESULT", total, added, flush=True)
     elif args.command == "track":
         from app.core.editor import Editor
@@ -45,15 +48,25 @@ def pipeline(args):
             project, output, args.val, test=args.test, skip_empty=not args.include_empty,
             by_video=not args.random_split))
     elif args.command == "train":
-        from app.core.trainer import start_training
-        data = args.data or project.root / "datasets" / "yolo" / "data.yaml"
+        from app.core.trainer import latest_dataset, start_training
+        from app.core.revisions import is_stale
+        data = args.data or latest_dataset(project)
+        if data is None:
+            raise ValueError("Export a YOLO dataset first or supply --data.")
+        if is_stale(project, data):
+            print("Project data changed since export. Training will use the saved dataset.", file=sys.stderr)
         process = start_training(project, data, args.model, args.epochs, args.batch,
                                  args.workers, args.device, args.imgsz, args.patience)
         try:
             return process.wait()
         except KeyboardInterrupt:
-            process.terminate()
-            process.wait()
+            # The foreground worker receives the same console interrupt.
+            print("Stopping after this epoch. Press Ctrl+C again to force stop.", file=sys.stderr)
+            try:
+                process.wait()
+            except KeyboardInterrupt:
+                process.kill()
+                process.wait()
             return 130
     elif args.command == "detect":
         import cv2
@@ -110,8 +123,13 @@ def main(argv=None):
     annotation.add_argument("label")
     annotation.add_argument("box", nargs=4, type=float)
     auto = commands.add_parser("auto-annotate", parents=[common])
-    auto.add_argument("--weights", type=Path, required=True)
+    auto.add_argument("--image-id", type=int, help="Scan only this unlabeled project image ID")
+    mode = auto.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--weights", type=Path)
+    mode.add_argument("--project-classes", action="store_true", help="Use local YOLOE text prompts")
+    auto.add_argument("--prompt", action="append", default=[], metavar="ID=TEXT")
     auto.add_argument("--conf", type=float, default=0.5)
+    auto.add_argument("--iou", type=float, default=0.7, help="NMS overlap threshold (default 0.70)")
     track = commands.add_parser("track", parents=[common])
     track.add_argument("image")
     track.add_argument("--track", type=int, help="Existing track ID")

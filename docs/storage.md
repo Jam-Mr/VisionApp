@@ -1,5 +1,11 @@
 # Project format v1
 
+The following additive tables are initialized on demand. Existing v1 projects keep their image and class IDs.
+
+- `image_hashes` caches each imported file's SHA-256 digest with its byte size and modification time in nanoseconds. Import recomputes the hash if either changes. The cache is removed with the image. Avoid editing files in place while preserving both size and modification time.
+- `dataset_revision` assigns a portable project identifier and revision at the first export. SQLite triggers advance the revision with changes to images, video membership, class names, boxes and suggestions. Rollbacks and changes to display colors leave it unchanged. An undo is another edit and can leave an earlier export marked out of date.
+- `vision-studio.json` is a per-export manifest beside the exported files. It contains no absolute paths. It records the revision, seed, grouping, skip-empty policy, requested fractions, actual counts and missing classes. Comparison uses the originating project identifier, so moving a project preserves its history. The revision tracks database edits and does not detect external file replacements.
+
 The editor adds two review tables to existing databases when needed. The suggestions table holds proposed labels, confidence and pixel corners separately from annotations. Negative IDs exist only in the canvas to distinguish suggestions from saved boxes. Accepting a proposal inserts an annotation and its score and origin into accepted_predictions in one transaction. Deleting the associated image or annotation removes dependent records. Exporters skip any image with unresolved proposals.
 
 The CLI calls app.core.project.Project. Project metadata and database access use the standard library.

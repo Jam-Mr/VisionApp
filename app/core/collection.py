@@ -2,6 +2,7 @@
 from tempfile import mkdtemp
 from pathlib import Path
 from app.core.tracks import rebuild
+from app.core.project import image_path
 
 
 def gallery(store):
@@ -13,9 +14,7 @@ def gallery(store):
 
 def delete_images(store, ids):
     """Remove selected project copies and cascade their annotation rows."""
-    folder = store.project.root / "images"
-    if folder.is_symlink() or folder.resolve().parent != store.project.root:
-        raise ValueError("Unsafe images directory")
+    folder = store.project.image_dir
     moved = []
     temp = Path(mkdtemp(prefix=".deleting-", dir=store.project.root))
     try:
@@ -25,10 +24,10 @@ def delete_images(store, ids):
             for key in set(ids):
                 affected.update(t for t, in db.execute("SELECT track FROM track_points WHERE image=?", (key,)))
                 row = db.execute("SELECT filename FROM images WHERE id=?", (key,)).fetchone()
-                if not row or Path(row[0]).name != row[0]:
+                if not row:
                     raise ValueError("Image record changed or invalid")
-                source = folder / row[0]
-                if source.is_symlink() or not source.is_file():
+                source = image_path(folder, row[0])
+                if not source.is_file():
                     raise ValueError("Invalid or missing project image")
                 staged = temp / str(key)
                 source.rename(staged)

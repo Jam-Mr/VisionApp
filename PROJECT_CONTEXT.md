@@ -31,7 +31,7 @@ CLI and desktop use app.core.exporters for seeded image splits, box validation a
 
 ## Phase 6 training
 
-TrainingPage uses QProcess with the same core training command as the CLI. Model imports and CUDA discovery stay outside Qt. Each run writes under runs/train-<timestamp> so progress, results.csv and best.pt belong to a single job. Auto selects GPU 0 when available. YOLO12n YAML trains from scratch by default, with YOLO11 and custom models available. The UI prefers the session export, falls back to the latest data.yaml under datasets/ and accepts a manual path. Stop ends the process immediately, so interrupted runs may be incomplete.
+TrainingPage uses QProcess with the same core training command as the CLI. Model imports and CUDA discovery stay outside Qt. Each run writes under runs/train-<timestamp> so progress, results.csv and best.pt belong to a single job. Auto selects GPU 0 when available. YOLO12n YAML trains from scratch by default, with YOLO11 and custom models available. The UI prefers the session export, falls back to the latest data.yaml under datasets/ and accepts a manual path. Stop requests a checkpoint at the epoch boundary. Force stop terminates the worker.
 
 ## Phase 7 local detection
 
@@ -51,4 +51,4 @@ Demonstrate video or photo input through trained-model detection in the desktop 
 
 ## Desktop design
 
-The project launcher precedes Collection when no project is open. Shared Qt styling in app/gui/theme.py keeps the workspace graphite so image and class colors stand out. Teal marks primary actions and viewfinder corners mark selected thumbnails.
+The launcher provides project creation, opening and recent folders. Shared Qt styling in app/gui/theme.py supports Graphite and Light. Amber marks primary actions and viewfinder corners mark selected thumbnails. English and Kazakh preferences are saved locally.

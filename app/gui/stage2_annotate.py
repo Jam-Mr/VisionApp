@@ -28,7 +28,7 @@ class Canvas(QGraphicsView):
     def load(self, pixmap):
         self.pointer = None
         self.scene().clear()
-        self.scene().addPixmap(pixmap)
+        self.source_item = self.scene().addPixmap(pixmap)
         self.setSceneRect(QRectF(pixmap.rect()))
         self.selection = self.drag = self.pan = None
         self.fit()
@@ -44,11 +44,13 @@ class Canvas(QGraphicsView):
             self.fit()
 
     def wheelEvent(self, event):
-        delta = event.angleDelta().y()
-        if not delta:
-            event.accept()
-            return
+        angle = event.angleDelta()
+        pixels = event.pixelDelta()
+        delta = angle.y() or pixels.y()
         if event.modifiers() & Qt.ControlModifier:
+            if not delta:
+                event.accept()
+                return
             level = max(0, min(16, self.zoom + (1 if delta > 0 else -1)))
             if level != self.zoom:
                 anchor = event.position().toPoint()
@@ -63,9 +65,17 @@ class Canvas(QGraphicsView):
             if not level:
                 self.fit()
         else:
-            amount = max(24, self.viewport().height() // 8)
-            bar = self.horizontalScrollBar() if event.modifiers() & Qt.ShiftModifier else self.verticalScrollBar()
-            bar.setValue(bar.value() - (amount if delta > 0 else -amount))
+            if not pixels.isNull():
+                dx, dy = pixels.x(), pixels.y()
+            else:
+                step = max(24, self.viewport().height() // 8)
+                dx, dy = round(step * angle.x() / 120), round(step * angle.y() / 120)
+            if event.modifiers() & Qt.ShiftModifier and not dx:
+                dx, dy = dy, 0
+            for bar, amount in ((self.horizontalScrollBar(), dx), (self.verticalScrollBar(), dy)):
+                bar.setValue(bar.value() - amount)
+        self.pointer = event.position()
+        self.viewport().update()
         event.accept()
 
     @staticmethod
@@ -75,6 +85,15 @@ class Canvas(QGraphicsView):
     @staticmethod
     def corners(rect):
         return [rect.topLeft(), rect.topRight(), rect.bottomRight(), rect.bottomLeft()]
+
+    def handles(self, rect):
+        points = self.corners(rect)
+        center = rect.center()
+        if rect.width() * self.transform().m11() >= 32:
+            points.extend([QPointF(center.x(), rect.top()), QPointF(center.x(), rect.bottom())])
+        if rect.height() * self.transform().m11() >= 32:
+            points.extend([QPointF(rect.left(), center.y()), QPointF(rect.right(), center.y())])
+        return points
 
     def hovered_box(self):
         if self.pointer is None or self.drag or self.pan is not None:
@@ -108,11 +127,18 @@ class Canvas(QGraphicsView):
             style = Qt.DashLine if key in self.interpolated else Qt.SolidLine
             if key in self.suggestions:
                 label, score = self.suggestions[key]
-                name, color, style = f"{label} {score:.0%}", theme.ACCENT, Qt.DashDotLine
+                name, color, style = f"{label} {score:.0%}", theme.accent(self), Qt.DashDotLine
+            ink = theme.contrasting_ink(color)
+            outline = QPen(ink, 4 / scale, style)
+            if style != Qt.SolidLine:
+                # Match the inner stroke's dash lengths despite the wider outline.
+                outline.setDashPattern([length / 2 for length in outline.dashPattern()])
+            painter.setPen(outline)
+            painter.drawRect(rect)
             painter.setPen(QPen(QColor(color), 2 / scale, style))
             painter.drawRect(rect)
             if key == self.selection or self.drag and box == self.preview:
-                for point in self.corners(rect):
+                for point in self.handles(rect):
                     size = 8 / scale
                     painter.fillRect(QRectF(point.x()-size/2, point.y()-size/2, size, size), QColor(color))
             if box != hovered:
@@ -122,13 +148,14 @@ class Canvas(QGraphicsView):
             painter.scale(1/scale, 1/scale)
             width = painter.fontMetrics().horizontalAdvance(name) + 14
             label = QRectF(0, -22 if rect.top()*scale > 22 else 0, width, 22)
-            painter.fillRect(label, QColor(theme.PANEL))
-            painter.setPen(Qt.white)
+            painter.fillRect(label, QColor(color))
+            painter.setPen(ink)
             painter.drawText(label, Qt.AlignCenter, name)
             painter.restore()
 
     def cancel(self):
         self.drag = None
+        self.pan = None
         self.viewport().update()
 
     def mousePressEvent(self, event):
@@ -150,14 +177,19 @@ class Canvas(QGraphicsView):
         self.press_point = event.position()
         self.start = p
         if not event.modifiers() & Qt.ShiftModifier:
-            for box in reversed(self.boxes):
-                corners = self.corners(self.rect(box))
-                for i, corner in enumerate(corners):
-                    if (corner-p).manhattanLength()*self.transform().m11() < 12:
-                        self.start = corners[(i+2)%4]
-                        self.begin(box, "resize")
-                        return
-                if self.rect(box).contains(p):
+            # Click the same object whose label is shown under the cursor.
+            hovered = self.hovered_box()
+            for box in ([hovered] if hovered else reversed(self.boxes)):
+                rect = self.rect(box)
+                handles = self.handles(rect) if box[0] == self.selection else self.corners(rect)
+                handle = min(handles, key=lambda pos: (pos - p).manhattanLength())
+                if (handle-p).manhattanLength()*self.transform().m11() < 12:
+                    self.start = rect.center() * 2 - handle
+                    mode = ("height" if handle.x() == rect.center().x() else
+                            "width" if handle.y() == rect.center().y() else "resize")
+                    self.begin(box, mode)
+                    return
+                if box is hovered:
                     self.begin(box, "move")
                     return
         if not self.sceneRect().contains(p):
@@ -195,7 +227,14 @@ class Canvas(QGraphicsView):
                 rect.moveLeft(max(0, min(rect.left(), area.width()-rect.width())))
                 rect.moveTop(max(0, min(rect.top(), area.height()-rect.height())))
             else:
-                rect = QRectF(self.start, p).normalized().intersected(area)
+                anchor = QPointF(self.start)
+                if mode == "height":
+                    anchor.setX(old[2])
+                    p.setX(old[4])
+                elif mode == "width":
+                    anchor.setY(old[3])
+                    p.setY(old[5])
+                rect = QRectF(anchor, p).normalized().intersected(area)
             self.preview = (*self.preview[:2], rect.left(), rect.top(), rect.right(), rect.bottom())
             self.viewport().update()
 

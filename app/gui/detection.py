@@ -3,8 +3,9 @@ from pathlib import Path
 from time import monotonic
 
 from app.gui import theme
+from app.gui.disabled_help import explain
 from app.gui.i18n import tr, say
-from PySide6.QtCore import QRect, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QRect, QUrl, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
@@ -101,6 +102,7 @@ class DetectionPage(QWidget):
         header.addWidget(self.expand)
         layout.addLayout(header)
         self.controls = QWidget()
+        explain(self.controls, "Stop detection before changing settings.")
         self.controls.setObjectName("panel")
         form = QFormLayout(self.controls)
         form.setContentsMargins(16, 16, 16, 16)
@@ -137,27 +139,35 @@ class DetectionPage(QWidget):
         form.addRow("Source", source)
         options = QHBoxLayout()
         self.confidence, self.iou = QDoubleSpinBox(), QDoubleSpinBox()
-        for control, label, value in ((self.confidence, "Confidence", 0.25), (self.iou, "IoU", 0.70)):
+        for control, label, value in ((self.confidence, "Confidence", 0.25), (self.iou, "IoU", 0.45)):
             control.setRange(0, 1)
             control.setSingleStep(0.05)
             control.setValue(value)
             options.addWidget(QLabel(label))
             options.addWidget(control)
             options.addSpacing(12)
+        self.iou.setToolTip(tr(self, "Lower IoU suppresses duplicate boxes more aggressively but may hide genuinely overlapping objects."))
         options.addStretch()
         self.ros_config = defaults()
         self.ros = QCheckBox(tr(self, "Publish to ROS2"))
+        explain(self.ros, "ROS2 not found. Set up ROS2 and restart Vision Studio.")
         self.ros.setEnabled(ros2_available())
         if not self.ros.isEnabled():
             self.ros.setToolTip(tr(self, "ROS2 not found"))
         output = QHBoxLayout()
         output.addWidget(self.ros)
+        if not self.ros.isEnabled():
+            output.addWidget(QLabel(tr(self, "ROS2 not found")))
         settings = QPushButton(tr(self, "ROS2 settings"))
         settings.clicked.connect(self.configure_ros)
         output.addWidget(settings)
         output.addStretch()
         form.addRow("Thresholds", options)
         form.addRow("Output", output)
+        self.problem = QLabel()
+        self.problem.setObjectName("warning")
+        self.problem.setWordWrap(True)
+        form.addRow(self.problem)
         self.preview = Preview()
         layout.addWidget(self.preview, 1)
         self.stats = QLabel()
@@ -170,6 +180,7 @@ class DetectionPage(QWidget):
         self.status.setTextFormat(Qt.PlainText)
         footer.addWidget(self.status, 1)
         self.stop = QPushButton("Stop")
+        explain(self.stop, "Start detection first.")
         self.stop.setEnabled(False)
         self.stop.clicked.connect(self.interrupt)
         self.start = QPushButton("Start detection")
@@ -181,6 +192,12 @@ class DetectionPage(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(30)
         self.timer.timeout.connect(self.display)
+        for field in (self.weights, self.video, self.address):
+            field.textChanged.connect(self.reset_results)
+        for field in (self.camera, self.confidence, self.iou):
+            field.valueChanged.connect(self.reset_results)
+        self.kind.currentIndexChanged.connect(self.reset_results)
+        self.preflight()
 
     def configure_ros(self):
         dialog = QDialog(self)
@@ -217,6 +234,7 @@ class DetectionPage(QWidget):
         domain.valueChanged.connect(refresh)
         refresh()
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Cancel).setText(tr(self, "Cancel"))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
@@ -228,6 +246,7 @@ class DetectionPage(QWidget):
     def load(self, project):
         if self.project != project:
             self.project = project
+            self.ros.setChecked(False)
             self.video.clear()
             self.address.clear()
             self.weights.clear()
@@ -244,16 +263,19 @@ class DetectionPage(QWidget):
         if not self.weights.text() or self.weights.text() == str(self.suggested):
             self.weights.setText(str(newest) if newest else "")
         self.suggested = newest
-        if not self.weights.text():
-            say(self.status, "Train a model or browse for a checkpoint.")
-        elif self.preview.image.isNull():
-            say(self.status, "Select a source to begin.")
+        self.preflight()
 
     def clear_preview(self):
         self.preview.image = QImage()
         self.preview.update()
         self.stats.clear()
         self.frame = 0
+
+    def reset_results(self):
+        if self.job is None:
+            self.clear_preview()
+            self.status.clear()
+            self.preflight()
 
     def toggle(self, expanded):
         self.controls.setVisible(not expanded)
@@ -267,31 +289,45 @@ class DetectionPage(QWidget):
 
     def pick_model(self):
         path, _ = QFileDialog.getOpenFileName(self, tr(self, "Choose trusted weights"),
-                                              str(self.project.root / "runs"), "YOLO weights (*.pt)")
+                                              str(self.project.root / "runs"), tr(self, "YOLO weights (*.pt)"))
         if path:
             self.weights.setText(path)
             self.status.clear()
 
     def pick_video(self):
-        path, _ = QFileDialog.getOpenFileName(self, tr(self, "Open video"), "",
-                                              "Video (*.mp4 *.avi *.mov *.mkv *.webm *.m4v);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, tr(self, "Open video"), self.window().video_folder(),
+                                              tr(self, "Video (*.mp4 *.avi *.mov *.mkv *.webm *.m4v);;All files (*)"))
         if path:
+            self.window().remember_video(path)
             self.video.setText(path)
+
+    def preflight(self):
+        weights = Path(self.weights.text().strip())
+        index = self.kind.currentIndex()
+        source = (self.video.text().strip(), self.camera.value(), self.address.text().strip())[index]
+        issues = []
+        if not weights.is_file() or weights.suffix.lower() != ".pt":
+            issues.append("Choose an existing .pt model.")
+        if index == 0 and not Path(source).is_file():
+            issues.append("Choose an existing video file.")
+        elif index == 2 and (not source.lower().startswith("rtsp://")
+                             or not QUrl(source).isValid() or not QUrl(source).host()):
+            issues.append("Enter an RTSP address starting with rtsp://")
+        issue = issues[0] if issues else ""
+        explain(self.start, *issues)
+        say(self.problem, issue)
+        self.problem.setVisible(bool(issue))
+        self.start.setEnabled(not issue and self.job is None)
+        return None if issue else (source, weights)
 
     def begin(self):
         if self.job:
             return
-        weights = Path(self.weights.text().strip())
-        index = self.kind.currentIndex()
-        source = (self.video.text().strip(), self.camera.value(), self.address.text().strip())[index]
-        if not weights.is_file() or weights.suffix.lower() != ".pt":
-            say(self.status, "Choose an existing .pt model.")
-        elif index == 0 and not Path(source).is_file():
-            say(self.status, "Choose an existing video file.")
-        elif index == 2 and not source.lower().startswith("rtsp://"):
-            say(self.status, "Enter an RTSP address starting with rtsp://")
-        else:
+        inputs = self.preflight()
+        if inputs:
+            source, weights = inputs
             self.clear_preview()
+            explain(self.start, "Detection is already running. Stop it before restarting.")
             self.controls.setEnabled(False)
             self.start.setEnabled(False)
             self.stop.setEnabled(True)
@@ -322,6 +358,8 @@ class DetectionPage(QWidget):
 
     def interrupt(self):
         if self.job:
+            explain(self.stop, "Stopping detection...")
+            explain(self.start, "Stopping detection...")
             self.stop.setEnabled(False)
             say(self.status, "Stopping detection...")
             self.job.requestInterruption()
@@ -341,6 +379,7 @@ class DetectionPage(QWidget):
         self.job.deleteLater()
         self.job = None
         self.controls.setEnabled(True)
+        explain(self.stop, "Start detection first.")
         self.stop.setEnabled(False)
-        self.start.setEnabled(True)
+        self.preflight()
         self.busy.emit(False)

@@ -166,6 +166,13 @@ def test_trim_preview(project, video, monkeypatch):
         preview.slider.setValue(8)
         preview.mark_out.click()
         assert "3 frames" in preview.summary.text()
+        from app.gui.disabled_help import reason_for
+        preview.slider.setValue(2)
+        assert "In marker" in reason_for(preview.mark_out)
+        preview.slider.setValue(9)
+        assert "Out marker" in reason_for(preview.mark_in)
+        preview.slider.setValue(8)
+        assert not reason_for(preview.mark_in) and not reason_for(preview.mark_out)
         preview.toggle()
         assert preview.slider.value() == 4
         for _ in range(4):
@@ -182,6 +189,20 @@ def test_trim_preview(project, video, monkeypatch):
         assert rows(project) == [("test_000004.jpg", 80, 40)]
         preview.full.click()
         assert preview.slider.bounds == (0, 20)
+
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+
+        app.processEvents()
+        preview.toggle()
+        assert preview.timer.isActive()
+        bar = preview.slider
+        QTest.mouseClick(bar, Qt.LeftButton, pos=QPoint(bar.width() - 1, bar.height() // 2))
+        assert not preview.timer.isActive()
+        assert preview.current == bar.value() == 20
+        QTest.mouseClick(bar, Qt.LeftButton, pos=QPoint(0, bar.height() // 2))
+        assert preview.current == bar.value() == 0
+        assert bar.bounds == (0, 20)
     finally:
         preview.reset()
         preview.close()
@@ -235,6 +256,42 @@ def test_repeat_extraction_and_renamed_copy(project, video, tmp_path):
     renamed.write_bytes((project.root / "images" / rows(project)[0][0]).read_bytes())
     assert import_images(project, [renamed]) == 0
     assert len(rows(project)) == 3
+
+
+def test_video_export_caution(project, video):
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app.gui.export_page import ExportPage
+
+    app = QApplication.instance() or QApplication([])
+    extract(project, video, step=1)
+    for name, _, _ in rows(project):
+        annotate(project, name, "box", (0, 0, 40, 20))
+    page = ExportPage()
+    page.load(project)
+    assert not page.run.isEnabled()
+    page.by_video.setChecked(False)
+    assert page.run.isEnabled()
+    assert "same video" in page.warning.text()
+    assert "unreliable" in page.warning.text()
+    assert "without source links" not in page.warning.text()
+    with project.connect() as db:
+        db.execute("DELETE FROM video_frames")
+    db.close()
+    page.load(project)
+    page.by_video.setChecked(True)
+    assert page.run.isEnabled()
+    assert "without source links" in page.warning.text()
+    for i, sample in enumerate(page.data.samples):
+        sample.path = project.root / f"photo_{i}.jpg"
+    page.update_counts()
+    assert "without source links" not in page.warning.text()
+    assert extract(project, video, step=1) == 0
+    page.load(project)
+    page.by_video.setChecked(True)
+    assert not page.run.isEnabled()
+    page.close()
 
 
 def test_export(project, video):

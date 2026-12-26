@@ -1,7 +1,13 @@
 """Stream local inference results to the caller."""
 import os
+from collections import deque
+from contextlib import closing
 from pathlib import Path
+from threading import Condition, Event, Thread
 from time import monotonic, sleep
+
+
+YOLOE_CHECKPOINT = "yoloe-26m-seg-pf.pt"
 
 
 def latest_weights(project):
@@ -15,6 +21,10 @@ def _model(project, weights, confidence, iou):
     if not 0 <= confidence <= 1 or not 0 <= iou <= 1:
         raise ValueError("Confidence and IoU must be between zero and one")
     os.environ.setdefault("YOLO_CONFIG_DIR", str(project.root / "runs" / ".config"))
+    if Path(weights).name.lower() == YOLOE_CHECKPOINT:
+        from ultralytics import YOLOE
+
+        return YOLOE(str(weights))
     from ultralytics import YOLO
 
     return YOLO(str(weights))
@@ -34,6 +44,65 @@ def preview_frames(project, source, weights, confidence, iou, cancelled, ros=Non
         yield from _frames(project, source, weights, confidence, iou, cancelled, sink)
 
 
+def _live_frames(capture, cancelled):
+    """Drain camera buffers independently. Only the newest frame waits for inference."""
+    available = Condition()
+    latest = deque(maxlen=1)
+    stop = Event()
+    error = None
+
+    def read():
+        nonlocal error
+        try:
+            while not stop.is_set():
+                ok, frame = capture.read()
+                if not ok:
+                    raise ValueError("No frame received. Check the source connection.")
+                with available:
+                    latest.append((monotonic(), frame))
+                    available.notify()
+        except Exception as exc:
+            with available:
+                error = exc
+                available.notify()
+        finally:
+            capture.release()
+
+    reader = Thread(target=read, name="LiveCapture", daemon=True)
+    reader.start()
+    try:
+        while not cancelled():
+            with available:
+                if latest:
+                    frame = latest.pop()
+                elif error is not None:
+                    raise error
+                else:
+                    available.wait(0.05)
+                    continue
+            yield frame
+    finally:
+        stop.set()
+        reader.join(timeout=1)
+
+
+def _video_frames(capture, cancelled):
+    """Preserve every video frame, including the final one."""
+    seen = False
+    try:
+        while not cancelled():
+            started = monotonic()
+            ok, frame = capture.read()
+            if not ok:
+                if not seen:
+                    raise ValueError("No frame received. Check the source connection.")
+                return
+            seen = True
+            yield started, frame
+    finally:
+        capture.release()
+
+
 def _frames(project, source, weights, confidence, iou, cancelled, sink):
     import cv2
 
@@ -47,19 +116,14 @@ def _frames(project, source, weights, confidence, iou, cancelled, sink):
             cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000])
     else:
         capture = cv2.VideoCapture(source)
-    try:
-        if not capture.isOpened():
-            raise ValueError("Cannot open the source. Check the video, camera or stream.")
-        rate = capture.get(cv2.CAP_PROP_FPS)
-        period = 1 / rate if not live and 0 < rate <= 240 else 0
-        seen = False
-        while not cancelled():
-            started = monotonic()
-            ok, frame = capture.read()
-            if not ok:
-                if live or not seen:
-                    raise ValueError("No frame received. Check the source connection.")
-                break
+    if not capture.isOpened():
+        capture.release()
+        raise ValueError("Cannot open the source. Check the video, camera or stream.")
+    rate = 0 if live else capture.get(cv2.CAP_PROP_FPS)
+    period = 1 / rate if 0 < rate <= 240 else 0
+    frames = _live_frames if live else _video_frames
+    with closing(frames(capture, cancelled)) as source_frames:
+        for started, frame in source_frames:
             if cancelled():
                 break
             result = model.predict(frame, conf=confidence, iou=iou, verbose=False)[0]
@@ -67,7 +131,8 @@ def _frames(project, source, weights, confidence, iou, cancelled, sink):
             for key in result.boxes.cls.tolist():
                 name = result.names[int(key)]
                 counts[name] = counts.get(name, 0) + 1
-            seen = True
+            if cancelled():
+                break
             annotated = result.plot()
             if sink:
                 sink.publish(result, annotated, started)
@@ -77,5 +142,3 @@ def _frames(project, source, weights, confidence, iou, cancelled, sink):
                 if remaining <= 0:
                     break
                 sleep(min(remaining, 0.02))
-    finally:
-        capture.release()

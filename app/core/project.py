@@ -4,7 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
 
 VERSION = 1
@@ -42,6 +42,17 @@ class ProjectError(ValueError):
     """Project format or structure is invalid."""
 
 
+def image_path(folder, filename):
+    """Only project-owned files may appear in the gallery or an export."""
+    if (not isinstance(filename, str) or filename in ("", ".", "..")
+            or PureWindowsPath(filename).name != filename or ":" in filename):
+        raise ProjectError(f"Invalid image path: {filename}")
+    path = folder / filename
+    if path.is_symlink():
+        raise ProjectError(f"Invalid image path: {filename}")
+    return path
+
+
 @dataclass
 class Project:
     root: Path
@@ -55,6 +66,19 @@ class Project:
     @property
     def metadata(self):
         return self.root / "project.json"
+
+    @property
+    def image_dir(self):
+        folder = self.root / "images"
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise ProjectError("Unsafe images directory")
+        return folder
+
+    def connect(self, *, timeout=5.0):
+        """Never silently recreate a missing database during an edit."""
+        db = sqlite3.connect(self.database.as_uri() + "?mode=rw", uri=True, timeout=timeout)
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
 
     @classmethod
     def create(cls, path):

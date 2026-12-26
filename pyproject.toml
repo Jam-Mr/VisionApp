@@ -16,7 +16,7 @@ vision = [
     "PySide6==6.11.1",
     "torch==2.7.1",
     "torchvision==0.22.1",
-    "ultralytics==8.3.205",
+    "ultralytics==8.4.260",
 ]
 
 [project.scripts]
@@ -26,7 +26,7 @@ diploma-vision = "app.cli:main"
 include = ["app*"]
 
 [tool.setuptools.package-data]
-"app.gui" = ["icons/*.svg", "icons/*.ico"]
+"app.gui" = ["icons/*.svg", "icons/*.ico", "logos/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -2,12 +2,12 @@
 import sqlite3
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QProcess, QEvent, QRect, QPoint, QTimer
+from PySide6.QtCore import Qt, QStandardPaths, QSize, QProcess, QEvent, QRect, QPoint, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QSlider,
-    QStackedWidget, QVBoxLayout, QWidget, QApplication, QStyle, QScrollArea, QSizePolicy,
+    QAbstractItemView, QDialogButtonBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem, QMessageBox, QProgressBar, QPushButton,
+    QStackedWidget, QVBoxLayout, QWidget, QApplication, QStyle, QScrollArea, QSizePolicy, QMenu, QStyleOptionButton, QStylePainter,
 )
 
 from app.core.collection import delete_images, gallery
@@ -16,12 +16,27 @@ from app.core.editor import Editor
 from app.core.project import Project
 from app.gui.main_window import Window
 from app.gui.window_frame import BrandLabel, CustomTitleWindow
-from app.gui.theme import FrameDelegate, STYLE, LIGHT, viewfinder, window_icon, app_icon
+from app.gui.about import AboutDialog
+from app.gui.new_project import NewProjectDialog
+from app.gui.theme import FrameDelegate, STYLE, LIGHT, UBUNTU, accent, viewfinder, window_icon, app_icon
+from app.gui.disabled_help import explain
 from app.gui.i18n import Bindings, tr, say, quantity
 from app.gui.export_page import ExportPage
 from app.gui.training import TrainingPage
 from app.gui.detection import DetectionPage
 from app.gui.stage1_collect import ImportJob, Preview, Thumbnails
+
+
+class RecentButton(QPushButton):
+    """Keep the menu indicator clear even with unusually wide system fonts."""
+
+    def paintEvent(self, event):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        # Keep the full label for accessibility and constrain only its painted width.
+        option.text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, max(0, self.width() - 40))
+        with QStylePainter(self) as painter:
+            painter.drawControl(QStyle.CE_PushButton, option)
 
 
 def fit_to_screen(rect, available):
@@ -45,6 +60,7 @@ class Workspace(CustomTitleWindow):
         self._resize_drag = None
         self._resize_margin = 7
         self.settings = settings
+        self.busy = False
         self.set_initial_size(QSize(1320, 840).boundedTo(self.screen().availableGeometry().size() * 0.92))
         self.setWindowTitle("Vision Studio")
         if self.windowIcon().isNull():
@@ -64,8 +80,8 @@ class Workspace(CustomTitleWindow):
         self.header = QWidget()
         self.header.setObjectName("header")
         bar = QHBoxLayout(self.header)
-        bar.setContentsMargins(16, 12, 16, 12)
-        bar.setSpacing(8)
+        bar.setContentsMargins(8, 12, 8, 12)
+        bar.setSpacing(5)
         self.header_mark = QLabel()
         bar.addWidget(self.header_mark)
         brand = BrandLabel("Vision Studio")
@@ -79,10 +95,12 @@ class Workspace(CustomTitleWindow):
         self.appearance = QComboBox()
         self.appearance.addItem("Graphite", "graphite")
         self.appearance.addItem("Light", "light")
+        self.appearance.addItem("Ubuntu", "ubuntu")
         bar.addWidget(self.appearance)
         self.language = QComboBox()
         self.language.addItem("English", "en")
         self.language.addItem("Қазақша", "kk")
+        self.language.addItem("Русский", "ru")
         self.language.setObjectName("language")
         bar.addWidget(self.language)
         for label in (self.header_mark, brand, self.project_name):
@@ -122,11 +140,18 @@ class Workspace(CustomTitleWindow):
         action_layout = QVBoxLayout(project_actions)
         action_layout.setContentsMargins(8, 8, 8, 8)
         action_layout.setSpacing(8)
-        self.button(action_layout, tr(self, "New project"), self.create)
+        self.sidebar_new = self.button(action_layout, tr(self, "New project"), self.create)
         self.button(action_layout, tr(self, "Open project"), self.choose)
+        self.recent_menu = QMenu(self)
+        self.switch_recent = RecentButton("Open recent")
+        self.switch_recent.setObjectName("recentProjects")
+        self.switch_recent.setMenu(self.recent_menu)
+        action_layout.addWidget(self.switch_recent)
         nav.addWidget(project_actions)
+        self.about_button = self.button(nav, tr(self, "About"), self.show_about)
         self.stack = Pages()
         scroll = QScrollArea()
+        self.page_view = scroll.viewport()
         scroll.setFrameShape(QScrollArea.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.stack)
@@ -140,6 +165,7 @@ class Workspace(CustomTitleWindow):
         self.stack.addWidget(self.export_page)
         self.training = TrainingPage()
         self.training.busy.connect(self.set_busy)
+        self.training.use_model.clicked.connect(self.use_trained_model)
         self.stack.addWidget(self.training)
         self.detection = DetectionPage()
         self.detection.busy.connect(self.set_busy)
@@ -163,6 +189,8 @@ class Workspace(CustomTitleWindow):
         self.button(actions, "Import folder", self.folder)
         self.button(actions, "Open video", self.video)
         actions.addStretch()
+        self.continue_button = self.button(actions, "Next unannotated", self.next_unannotated)
+        self.continue_button.hide()
         actions.setSpacing(8)
         self.preview = Preview()
         controls.addWidget(self.preview)
@@ -170,8 +198,9 @@ class Workspace(CustomTitleWindow):
         info = QHBoxLayout()
         layout.addLayout(info)
         self.message = QLabel()
+        self.message.setTextFormat(Qt.PlainText)
         self.message.setObjectName("hint")
-        self.preview.warning.connect(self.message.setText)
+        self.preview.warning.connect(lambda message: say(self.message, message))
         self.message.setWordWrap(True)
         info.addWidget(self.message, 1)
         self.progress = QProgressBar()
@@ -182,16 +211,13 @@ class Workspace(CustomTitleWindow):
         self.cancel.hide()
         tools = QHBoxLayout()
         layout.addLayout(tools)
-        self.count = QLabel("0 images")
+        self.count = QLabel()
+        self.count.setWordWrap(True)
         tools.addWidget(self.count, 1)
         self.filter = QComboBox()
         self.filter.addItems(["All images", "Annotated", "Unannotated", "Needs review"])
         self.filter.currentIndexChanged.connect(self.filter_items)
         tools.addWidget(self.filter)
-        self.size_control = QSlider(Qt.Horizontal)
-        self.size_control.setRange(90, 240)
-        self.size_control.setValue(156)
-        self.size_control.valueChanged.connect(self.resize_icons)
         self.remove = self.button(tools, "Delete selected", self.delete)
         self.grid = QListWidget()
         self.grid.setViewMode(QListWidget.IconMode)
@@ -216,6 +242,7 @@ class Workspace(CustomTitleWindow):
 
         self.start_page = QWidget()
         welcome = QHBoxLayout(self.start_page)
+        self.welcome = welcome
         welcome.setContentsMargins(48, 32, 48, 32)
         welcome.setSpacing(64)
         welcome.addStretch()
@@ -227,19 +254,34 @@ class Workspace(CustomTitleWindow):
         title = QLabel("Vision Studio")
         title.setObjectName("launchTitle")
         intro.addWidget(title)
-        description = QLabel(tr(self, "Label frames, train a model and detect objects\nin live video"))
+        description = QLabel(tr(self, "Label images, train a model and detect objects in live video."))
         description.setObjectName("intro")
+        description.setWordWrap(True)
         intro.addWidget(description)
         intro.addSpacing(12)
         choices = QHBoxLayout()
         choices.setSpacing(12)
-        self.button(choices, tr(self, "New project"), self.create).setObjectName("primary")
+        self.launch_new = self.button(choices, tr(self, "New project"), self.create)
+        self.launch_new.setObjectName("primary")
         self.button(choices, tr(self, "Open project"), self.choose)
         choices.addStretch()
         intro.addLayout(choices)
+        self.launch_recent = QPushButton("Open recent")
+        self.launch_recent.setObjectName("recentProjects")
+        self.launch_recent.setMenu(self.recent_menu)
+        intro.addWidget(self.launch_recent, 0, Qt.AlignLeft)
+        self.launch_status = QLabel()
+        self.launch_status.setObjectName("warning")
+        self.launch_status.setWordWrap(True)
+        self.launch_status.hide()
+        intro.addWidget(self.launch_status)
+        self.launch_about = QPushButton(tr(self, "About"))
+        self.launch_about.clicked.connect(self.show_about)
+        intro.addWidget(self.launch_about, 0, Qt.AlignLeft)
         intro.addStretch()
         welcome.addLayout(intro)
         guide = QWidget()
+        self.guide = guide
         guide.setObjectName("panel")
         guide.setMinimumWidth(400)
         steps = QVBoxLayout(guide)
@@ -279,33 +321,53 @@ class Workspace(CustomTitleWindow):
         self.remove.setEnabled(False)
         self.setAcceptDrops(True)
         self.launch_mark = mark
+        self.recent = settings.value("recentProjects", [], type=list) if settings is not None else []
+        self.recent = [p for p in self.recent if isinstance(p, str) and p][:8]
+        self.update_recent()
+        explain(self.sidebar, "Wait for the current task to finish.")
+        explain(self.language, "Wait for the current task to finish.")
+        explain(self.export_button, "Create or open a project to begin.")
+        explain(self.annotate, "No available images. Import photos or extract video frames first.")
+        explain(self.controls, "Create or open a project to begin.")
+        explain(self.grid, "Wait for the import to finish or cancel it.")
+        explain(self.remove, "Select one or more images in the gallery.")
+        explain(self.cancel, "Cancelling...")
         self.bindings = Bindings(self)
         if settings is not None:
-            self.language.setCurrentIndex(int(settings.value("language") == "kk"))
-            self.appearance.setCurrentIndex(int(settings.value("theme") == "light"))
+            self.language.setCurrentIndex(max(0, self.language.findData(settings.value("language", "en"))))
+            self.appearance.setCurrentIndex(max(0, self.appearance.findData(settings.value("theme", "graphite"))))
         self.apply_preferences()
         self.appearance.currentIndexChanged.connect(self.apply_preferences)
         self.language.currentIndexChanged.connect(self.apply_preferences)
 
+    def show_about(self):
+        dialog = AboutDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def apply_preferences(self, index=None):
         code = self.language.currentData()
-        light = self.appearance.currentData() == "light"
-        if self.property("light") != light:
+        theme = self.appearance.currentData()
+        light = theme == "light"
+        if self.property("theme") != theme:
+            self.setProperty("theme", theme)
             self.setProperty("light", light)
-            self.setStyleSheet(LIGHT if light else STYLE)
+            self.setStyleSheet({"light": LIGHT, "ubuntu": UBUNTU}.get(theme, STYLE))
             self.update_window_icons()
-            mark = viewfinder(light)
+            mark = viewfinder(light, accent(self))
             self.header_mark.setPixmap(mark.scaledToWidth(32, Qt.SmoothTransformation))
             self.launch_mark.setPixmap(mark.scaledToWidth(60, Qt.SmoothTransformation))
         if self.property("uiLanguage") != code:
             self.setProperty("uiLanguage", code)
             self.bindings.apply()
-            for combo, names in ((self.appearance, ("Graphite", "Light")),
+            for combo, names in ((self.appearance, ("Graphite", "Light", "Ubuntu")),
                                  (self.filter, ("All images", "Annotated", "Unannotated", "Needs review")),
                                  (self.detection.kind, ("Video file", "Camera", "RTSP stream"))):
                 for i, name in enumerate(names):
                     combo.setItemText(i, tr(self, name))
-            for widget, name in ((self.appearance, "Theme"), (self.language, "Language"),
+            for widget, name in ((self.preview.slider, "Video frame"),
+                                 (self.editor.timeline, "Annotation frame"),
+                                 (self.appearance, "Theme"), (self.language, "Language"),
                                  (self.minimize_button, "Minimize"), (self.close_button, "Close"),
                                  (self.maximize_button, "Restore" if self._is_expanded() else "Maximize")):
                 widget.setToolTip(tr(self, name))
@@ -331,6 +393,7 @@ class Workspace(CustomTitleWindow):
             self.settings.sync()
 
     def set_busy(self, busy):
+        self.busy = busy
         self.sidebar.setDisabled(busy)
         self.language.setDisabled(busy)
 
@@ -504,15 +567,41 @@ class Workspace(CustomTitleWindow):
         return button
 
     def create(self):
-        path, _ = QFileDialog.getSaveFileName(self, tr(self, "Create a new project folder"),
-                                              "NewProject", options=QFileDialog.DontConfirmOverwrite)
-        if path:
-            self.open_project(path, create=True)
+        if self.busy:
+            return
+        folder = self.project_parent()
+        if not self.store:
+            documents = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+            folder = Path(documents) if documents and Path(documents).is_dir() else Path.home()
+        NewProjectDialog(self, folder).open()
+
+    def project_parent(self):
+        return self.store.project.root.parent if self.store else Path.cwd()
+
+    def video_folder(self):
+        folder = getattr(self, "last_video_folder", None)
+        return str(folder if folder and folder.is_dir() else self.project_parent())
+
+    def remember_video(self, path):
+        self.last_video_folder = Path(path).resolve().parent
 
     def choose(self):
-        path = QFileDialog.getExistingDirectory(self, tr(self, "Open project folder"))
+        path = QFileDialog.getExistingDirectory(self, tr(self, "Open project folder"), str(self.project_parent()))
         if path:
             self.open_project(path)
+
+    def update_recent(self):
+        current = self.store.project.root if self.store else None
+        self.recent_menu.clear()
+        for entry in self.recent:
+            path = Path(entry)
+            if path == current:
+                continue
+            label = f"{path.name}    ·    {path.parent}".replace("&", "&&")
+            action = self.recent_menu.addAction(label)
+            action.triggered.connect(lambda checked=False, p=path: self.open_project(p))
+        for button in (self.launch_recent, self.switch_recent):
+            button.setVisible(not self.recent_menu.isEmpty())
 
     def startup(self, path=None):
         if path is not None:
@@ -522,39 +611,60 @@ class Workspace(CustomTitleWindow):
             if previous:
                 self.open_project(previous, restoring=True)
 
-    def open_project(self, path, create=False, *, restoring=False):
-        if self.job:
+    def open_project(self, path, create=False, *, restoring=False, on_error=None):
+        if self.busy:
             return
         try:
             project = Project.create(path) if create else Project.open(path)
+            store = Editor(project)
+            snapshot = gallery(store), pending_images(store)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            if not restoring:
+            if on_error:
+                on_error(exc)
+            elif restoring:
+                say(self.launch_status, "The last project could not be opened. Choose its folder or another project.")
+                self.launch_status.show()
+            else:
                 QMessageBox.warning(self, tr(self, "Project"), tr(self, str(exc)))
             return
         self.preview.reset()
-        self.store = Editor(project)
+        self.store = store
+        self.message.setToolTip("")
         self.sidebar.show()
         self.export_button.setEnabled(True)
         self.project_name.setText(project.name)
+        self.project_name.setToolTip(str(project.root))
         self.controls.setEnabled(True)
         self.filter.setCurrentIndex(0)
         say(self.message, "Import photos or open a video. Double-click a thumbnail to annotate.")
-        self.show_collection()
+        self.show_collection(snapshot)
+        self.recent = [str(project.root), *(p for p in self.recent if Path(p) != project.root)][:8]
+        self.update_recent()
         if self.settings is not None:
             self.settings.setValue("lastProject", str(project.root))
+            self.settings.setValue("recentProjects", self.recent)
             self.settings.sync()
+        return True
 
-    def show_collection(self):
+    def show_collection(self, snapshot=None):
         self.export_button.setChecked(False)
         self.stack.setCurrentWidget(self.page)
         self.collect.setChecked(True)
         self.annotate.setChecked(False)
         if self.store:
-            self.refresh()
+            self.refresh(snapshot)
 
     def update_stage(self):
         self.train_button.setChecked(self.stack.currentWidget() == self.training)
         self.detect_button.setChecked(self.stack.currentWidget() == self.detection)
+
+    def use_trained_model(self):
+        best = self.training.directory / "weights" / "best.pt"
+        self.show_detection()
+        self.detection.weights.setText(str(best))
+        self.detection.clear_preview()
+        self.detection.expand.setChecked(False)
+        say(self.detection.status, "Select a source to begin.")
 
     def show_detection(self):
         self.preview.pause()
@@ -598,12 +708,38 @@ class Workspace(CustomTitleWindow):
         self.collect.setChecked(False)
         self.annotate.setChecked(True)
 
+    def next_unannotated(self):
+        keys = list(self.items)
+        current = self.grid.currentItem()
+        key = current.data(Qt.UserRole) if current else None
+        if key is None and self.editor.store and self.editor.store.project == self.store.project:
+            key = self.editor.image
+        start = keys.index(key) + 1 if key in self.items else 0
+        for key in keys[start:] + keys[:start]:
+            item = self.items[key]
+            if key not in self.pending and not item.data(Qt.UserRole + 1):
+                self.show_editor(item)
+                return
+
     def resize_icons(self, width):
         self.grid.setIconSize(QSize(width, width*2//3))
         self.grid.setGridSize(QSize(width+22, width*2//3+68))
 
     def eventFilter(self, watched, event):
         kind = event.type()
+        if (kind == QEvent.Show and isinstance(watched, QDialogButtonBox)
+                and watched.window().parentWidget() is not None
+                and watched.window().parentWidget().window() is self):
+            for role, caption in ((QDialogButtonBox.Yes, "Yes"), (QDialogButtonBox.No, "No"),
+                                  (QDialogButtonBox.Cancel, "Cancel"), (QDialogButtonBox.Close, "Close")):
+                button = watched.button(role)
+                if button:
+                    button.setText(tr(self, caption))
+        if watched is self.page_view and kind == QEvent.Resize:
+            compact = event.size().width() < 960
+            self.guide.setVisible(not compact)
+            margin = 20 if compact else 48
+            self.welcome.setContentsMargins(margin, 32, margin, 32)
         if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
             self._end_window_drag()
         elif watched is self and kind in (QEvent.WindowDeactivate, QEvent.Hide):
@@ -617,7 +753,7 @@ class Workspace(CustomTitleWindow):
             delta = event.angleDelta().y()
             if delta:
                 step = 12 if delta > 0 else -12
-                self.size_control.setValue(self.size_control.value() + step)
+                self.resize_icons(max(90, min(240, self.grid.iconSize().width() + step)))
             return True
         return super().eventFilter(watched, event)
 
@@ -643,12 +779,16 @@ class Workspace(CustomTitleWindow):
             self.thumbs.wait()
             self.thumbs = None
 
-    def refresh(self):
+    def refresh(self, snapshot=None):
+        try:
+            (images, missing, annotated), pending = snapshot or (gallery(self.store), pending_images(self.store))
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            say(self.message, "Collection failed: {0}", str(exc))
+            return
         self.stop_thumbnails()
         self.items.clear()
         self.grid.clear()
-        images, missing, annotated = gallery(self.store)
-        self.pending = pending_images(self.store)
+        self.pending = pending
         labeled = 0
         for key, name, *_ in images:
             done = key in annotated and key not in self.pending
@@ -660,6 +800,7 @@ class Workspace(CustomTitleWindow):
             self.grid.addItem(item)
             self.items[key] = item
         self.gallery_stats = len(images), labeled, missing
+        self.continue_button.setVisible(len(images) > labeled + len(self.items.keys() & self.pending.keys()))
         self.describe_gallery()
         self.filter_items()
         self.annotate.setEnabled(bool(images))
@@ -705,7 +846,7 @@ class Workspace(CustomTitleWindow):
 
     def files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, tr(self, "Import images"), "",
-            "Images (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff)")
+            tr(self, "Images (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff)"))
         if paths:
             self.start(paths)
 
@@ -715,8 +856,8 @@ class Workspace(CustomTitleWindow):
             self.start([path])
 
     def video(self):
-        path, _ = QFileDialog.getOpenFileName(self, tr(self, "Open video"), "",
-            "Video (*.mp4 *.avi *.mov *.mkv *.webm *.m4v)")
+        path, _ = QFileDialog.getOpenFileName(self, tr(self, "Open video"), self.video_folder(),
+            tr(self, "Video (*.mp4 *.avi *.mov *.mkv *.webm *.m4v)"))
         if path:
             self.load_video(path)
 
@@ -724,6 +865,7 @@ class Workspace(CustomTitleWindow):
         try:
             say(self.message, "Set In and Out on the timeline. The estimate excludes duplicate checks.")
             self.preview.load(path, self.store.project)
+            self.remember_video(path)
         except (ValueError, OSError, sqlite3.Error) as exc:
             say(self.message, str(exc))
 
@@ -747,13 +889,16 @@ class Workspace(CustomTitleWindow):
         self.start([self.preview.path], self.preview.step.value(), end - start + 1, (start, end))
 
     def start(self, paths, step=None, total=0, bounds=(0, None)):
-        if self.job or not self.store:
+        if self.busy or not self.store:
             return
+        self.message.setToolTip("")
         self.preview.pause()
         if step is None and all(Path(p).is_file() for p in paths):
             total = len(paths)
         self.job = ImportJob(self.store.project, paths, step, total, bounds)
         self.set_busy(True)
+        explain(self.controls, "Wait for the import to finish or cancel it.")
+        explain(self.remove, "Wait for the import to finish or cancel it.")
         self.controls.setEnabled(False)
         self.grid.setEnabled(False)
         self.remove.setEnabled(False)
@@ -775,11 +920,13 @@ class Workspace(CustomTitleWindow):
 
     def finish(self):
         say(self.message, *self.job.result_message)
+        self.message.setToolTip("\n".join(self.job.unreadable))
         self.job = None
         self.progress.hide()
         self.cancel.hide()
         self.set_busy(False)
         self.controls.setEnabled(True)
+        explain(self.remove, "Select one or more images in the gallery.")
         self.grid.setEnabled(True)
         self.refresh()
 

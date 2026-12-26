@@ -2,19 +2,23 @@
 import sqlite3
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker
-from PySide6.QtGui import QColor, QImage, QPixmap, QShortcut
+from PySide6.QtCore import Qt, QRectF, Signal, QSignalBlocker
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QColorDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget, QComboBox,
-    QTabWidget, QSlider, QSizePolicy,
+    QTabWidget, QSizePolicy,
 )
 
+from app.core.annotations import representative_color
 from app.core.editor import Editor
 from app.core.tracks import TrackCommand, context
 from app.core.project import Project
 from app.gui.stage2_annotate import Canvas
-from app.gui.theme import STYLE
+from app.gui.stage1_collect import read_photo
+from app.gui.theme import STYLE, class_swatch
+from app.gui.slider import HorizontalSlider
+from app.gui.disabled_help import explain
 from app.gui.i18n import tr
 from app.gui.auto_dialog import AutoDialog
 from app.core.auto_annotate import pending_images, proposals, review
@@ -24,12 +28,17 @@ from app.core.auto_annotate import pending_images, proposals, review
 class BoxCommand:
     old: tuple | None
     new: tuple | None
+    prediction: tuple | None = None
+    first_color: str | None = None
 
     def apply(self, store, image, undo):
+        before, after = (self.new, self.old) if undo else (self.old, self.new)
+        result, self.prediction = store.change_with_origin(
+            image, before, after, self.prediction, first_color=self.first_color)
         if undo:
-            self.old = store.change(image, self.new, self.old)
+            self.old = result
         else:
-            self.new = store.change(image, self.old, self.new)
+            self.new = result
 
 
 class Window(QMainWindow):
@@ -56,15 +65,19 @@ class Window(QMainWindow):
         self.title.setTextFormat(Qt.PlainText)
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title.setObjectName("heading")
+        self.auto = self.button(top, "Auto-annotate", self.auto_annotate)
+        self.auto.setObjectName("primary")
+        self.auto.setToolTip(tr(self, "Use a trained model to suggest boxes for review."))
         top.addWidget(self.title, 1)
         self.project_button = self.button(top, "Open project", self.choose)
-        self.button(top, "Undo", self.undo, "Ctrl+Z")
-        self.button(top, "Redo", self.redo, "Ctrl+Y")
+        self.undo_button = self.button(top, "Undo", self.undo, "Ctrl+Z")
+        self.redo_button = self.button(top, "Redo", self.redo, "Ctrl+Y")
+        explain(self.undo_button, "No edits to undo on this frame.")
+        explain(self.redo_button, "Undo an edit on this frame first.")
+        self.update_history()
         self.canvas = Canvas()
         QShortcut("Escape", self, activated=self.canvas.cancel)
         self.button(top, "Fit", self.canvas.fit, "F")
-        self.auto = self.button(top, "Auto-annotate", self.auto_annotate)
-        self.auto.setObjectName("primary")
         self.next_review = self.button(top, "Next suggestion", self.jump_pending)
         self.next_review.hide()
         body = QHBoxLayout()
@@ -92,18 +105,28 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(4)
         side.addLayout(row)
-        self.button(row, "Rename", lambda: self.edit_class("name"))
-        self.button(row, "Color", lambda: self.edit_class("color"))
-        self.button(row, "Remove", lambda: self.edit_class("remove"))
+        self.class_actions = [
+            self.button(row, "Rename", lambda: self.edit_class("name")),
+            self.button(row, "Color", lambda: self.edit_class("color")),
+            self.button(row, "Remove", lambda: self.edit_class("remove")),
+        ]
         side = QVBoxLayout(objects)
         side.setContentsMargins(8, 12, 8, 8)
         side.setSpacing(8)
         self.active_class = QComboBox()
         self.active_class.currentIndexChanged.connect(self.labels.setCurrentRow)
         side.addWidget(self.active_class)
+        self.color_hint = QLabel("Automatic color from the first box you draw. Override it under Classes.")
+        self.color_hint.setObjectName("hint")
+        self.color_hint.setWordWrap(True)
+        self.color_hint.hide()
+        side.addWidget(self.color_hint)
         self.objects = QListWidget()
         side.addWidget(self.objects)
-        self.remove_box = self.button(side, "Delete box", self.delete_box)
+        box_actions = QHBoxLayout()
+        side.addLayout(box_actions)
+        self.change_class = self.button(box_actions, "Change class", self.reclassify)
+        self.remove_box = self.button(box_actions, "Delete box", self.delete_box)
         self.review_panel = QWidget()
         self.review_panel.setObjectName("review")
         decisions = QVBoxLayout(self.review_panel)
@@ -134,7 +157,7 @@ class Window(QMainWindow):
         timeline = QHBoxLayout()
         layout.addLayout(timeline)
         self.previous = self.button(timeline, "Previous", lambda: self.navigate(-1), "A")
-        self.timeline = QSlider(Qt.Horizontal)
+        self.timeline = HorizontalSlider()
         self.timeline.setTracking(False)
         self.timeline.valueChanged.connect(lambda value: self.navigate(value - self.index))
         timeline.addWidget(self.timeline, 1)
@@ -161,18 +184,23 @@ class Window(QMainWindow):
         if not self.store or self.auto_job:
             return
         self.canvas.cancel()
-        dialog = AutoDialog(self, self.store.project)
+        try:
+            dialog = AutoDialog(self, self.store.project, self.image)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self.warn(exc)
+            return
         self.auto_job = dialog.process
         self.auto_dialog = dialog
         self.busy.emit(True)
         try:
             dialog.exec()
+            added = dialog.count
         finally:
             self.auto_job = self.auto_dialog = None
             dialog.deleteLater()
             self.busy.emit(False)
         self.reload()
-        if self.pending:
+        if added and self.pending:
             self.tabs.setCurrentIndex(0)
             if self.image not in self.pending:
                 self.jump_pending()
@@ -196,6 +224,7 @@ class Window(QMainWindow):
         except (ValueError, sqlite3.Error) as exc:
             self.warn(exc)
             return
+        self.future.clear()
         self.refresh_classes(self.canvas.active)
         self.reload()
 
@@ -226,12 +255,15 @@ class Window(QMainWindow):
         if not images:
             self.warn("No available images. Import photos or extract video frames first.")
             return
+        same_project = self.store and self.store.project.root == store.project.root
+        if same_project and image_id is None and self.index >= 0:
+            image_id = self.image
         self.store, self.images, self.missing = store, images, missing
         with QSignalBlocker(self.timeline):
             self.timeline.setRange(0, len(images) - 1)
         self.track_choice.clear()
         self.index = -1
-        self.refresh_classes()
+        self.refresh_classes(self.canvas.active if same_project else None)
         self.tabs.setCurrentIndex(0 if self.canvas.classes else 1)
         start = next((i for i, row in enumerate(images) if row[0] == image_id), 0)
         self.navigate(start + 1)
@@ -247,18 +279,14 @@ class Window(QMainWindow):
         self.image, filename, w, h = self.images[index]
         self.history.clear()
         self.future.clear()
-        image = QImage(str(self.store.project.root / "images" / filename))
-        if image.isNull() or (image.width(), image.height()) != (w, h):
-            import cv2
-            import numpy as np
-            data = np.fromfile(self.store.project.root / "images" / filename, dtype=np.uint8)
-            frame = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
-            if frame is not None and frame.shape[:2] == (h, w):
-                image = QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888).copy()
-            else:
-                image = QImage()
-        self.canvas.load(QPixmap.fromImage(image))
-        self.canvas.setEnabled(not image.isNull())
+        image = read_photo(self.store.project.root / "images" / filename)
+        readable = not image.isNull() and (image.width(), image.height()) == (w, h)
+        explain(self.previous, "Already at the first frame.")
+        explain(self.forward, "Already at the last frame.")
+        self.canvas.load(QPixmap.fromImage(image) if readable else QPixmap())
+        for widget in (self.canvas, self.objects, self.review_panel, self.track_panel):
+            explain(widget, "Cannot read this image. Restore the original file or choose another frame.")
+            widget.setEnabled(readable)
         self.title.setText(filename)
         self.title.setToolTip(filename)
         self.previous.setEnabled(index > 0)
@@ -266,11 +294,10 @@ class Window(QMainWindow):
         with QSignalBlocker(self.timeline):
             self.timeline.setValue(index)
         self.reload()
-        if image.isNull():
-            self.warn("Unreadable image or changed dimensions. Use Next to continue.")
 
     def refresh_classes(self, active=None):
         self.canvas.cancel()
+        self.pending_colors = self.store.pending_colors()
         self.canvas.classes = {k: (n, c) for k, n, c in self.store.classes()}
         self.class_indices = {key: i for i, key in enumerate(self.canvas.classes)}
         self.labels.clear()
@@ -281,17 +308,26 @@ class Window(QMainWindow):
             item = QListWidgetItem(f"[{self.class_indices[key]}] {name}")
             if i < 9:
                 item.setToolTip(tr(self, "Shortcut: {0}", i+1))
-            item.setForeground(QColor(color))
+            icon = class_swatch(color)
+            item.setIcon(icon)
+            self.active_class.setItemIcon(i, icon)
             self.labels.addItem(item)
         keys = list(self.canvas.classes)
-        self.pick(keys.index(active) if active in keys else 0)
+        if keys:
+            self.pick(keys.index(active) if active in keys else 0)
+        else:
+            self.activate(-1)
 
     def pick(self, row):
         if row < self.labels.count():
             self.labels.setCurrentRow(row)
 
     def activate(self, row):
+        for action in self.class_actions:
+            explain(action, "Add or select a class first.")
+            action.setEnabled(row >= 0)
         self.canvas.active = list(self.canvas.classes)[row] if row >= 0 else None
+        self.color_hint.setVisible(self.canvas.active in self.pending_colors)
         with QSignalBlocker(self.active_class):
             self.active_class.setCurrentIndex(row)
 
@@ -314,6 +350,8 @@ class Window(QMainWindow):
         try:
             self.refresh_classes(self.store.set_class(key, name, color))
             self.reload()
+        except sqlite3.IntegrityError as exc:
+            self.warn("A class with this name already exists." if "classes.name" in str(exc) else exc)
         except (ValueError, sqlite3.Error) as exc:
             self.warn(exc)
 
@@ -325,7 +363,7 @@ class Window(QMainWindow):
         if action == "name":
             name, ok = QInputDialog.getText(self, tr(self, "Rename"), tr(self, "Class name"), text=name)
             if ok:
-                self.save_class(key, name, color)
+                self.save_class(key, name, None)
         elif action == "color":
             choice = QColorDialog.getColor(QColor(color), self)
             if choice.isValid():
@@ -363,6 +401,8 @@ class Window(QMainWindow):
                 self.warn(exc)
 
     def reload(self):
+        self.canvas.cancel()
+        self.update_history()
         self.canvas.boxes = self.store.boxes(self.image)
         self.pending = pending_images(self.store)
         self.next_review.setVisible(any(i != self.image for i in self.pending))
@@ -402,7 +442,7 @@ class Window(QMainWindow):
                 track, origin = self.members[box[0]]
                 kind = tr(self, "key") if origin == "keyframe" else tr(self, "interp")
                 label += tr(self, " · T{0} · {1}").format(track, kind)
-            self.objects.addItem(label)
+            self.objects.addItem(QListWidgetItem(self.active_class.itemIcon(self.class_indices[cls]), label))
         self.canvas.selection = None
         self.canvas.viewport().update()
         hints = [tr(self, "Autosave on")]
@@ -416,6 +456,12 @@ class Window(QMainWindow):
             hints.append(tr(self, "Click two opposite corners to draw a box" if self.canvas.classes
                             else "Add a class, then draw a box around an object"))
         self.status.setText("   ·   ".join(hints))
+        if not self.canvas.isEnabled():
+            self.canvas.boxes.clear()
+            self.objects.clear()
+            self.review_panel.hide()
+            self.track_panel.hide()
+            self.status.setText(tr(self, "Cannot read this image. Restore the original file or choose another frame."))
         self.frame_number.setText(tr(self, "Frame {0} of {1}", self.index + 1, len(self.images)))
         self.update_track_actions()
 
@@ -434,8 +480,23 @@ class Window(QMainWindow):
     def update_track_actions(self):
         key = self.canvas.selection
         suggestion = key is not None and key < 0
-        self.keyframe.setEnabled(key is not None and not suggestion)
-        self.remove_box.setEnabled(key is not None and not suggestion)
+        editable = self.canvas.isEnabled() and key is not None and not suggestion
+        reason = None
+        if not self.canvas.isEnabled():
+            reason = "Cannot read this image. Restore the original file or choose another frame."
+        elif suggestion:
+            reason = "Accept the suggestion first or select an existing box."
+        elif key is None:
+            reason = "Select a box on this frame."
+        explain(self.keyframe, reason)
+        explain(self.remove_box, "Use Reject to remove a suggestion." if suggestion else reason)
+        explain(self.change_class, reason,
+                "Track boxes cannot be reclassified individually." if key in self.members else None,
+                "Add another class first." if len(self.canvas.classes) < 2 else None)
+        explain(self.outside, "Select an existing track or set a keyframe first.")
+        self.keyframe.setEnabled(editable)
+        self.remove_box.setEnabled(editable)
+        self.change_class.setEnabled(editable and key not in self.members and len(self.canvas.classes) > 1)
         self.accept_box.setText(tr(self, "Accept" if suggestion else "Accept all"))
         self.reject_box.setText(tr(self, "Reject" if suggestion else "Reject all"))
         self.review_text.setText(tr(self, "Selected suggestion") if suggestion else
@@ -450,14 +511,13 @@ class Window(QMainWindow):
             return
         box = self.canvas.boxes[row]
         command = TrackCommand(self.track_choice.currentData(), box, box)
-        if self.execute(command, False):
-            self.future.clear()
+        self.execute(command, False)
 
     def mark_outside(self):
         track = self.track_choice.currentData()
         action = "clear_outside" if track in self.outside_tracks else "outside"
-        if track and self.execute(TrackCommand(track, None, None, action), False):
-            self.future.clear()
+        if track:
+            self.execute(TrackCommand(track, None, None, action), False)
 
     def select_row(self, key):
         self.objects.setCurrentRow(next((i for i, b in enumerate(self.canvas.boxes) if b[0] == key), -1))
@@ -470,10 +530,36 @@ class Window(QMainWindow):
         self.update_track_actions()
         self.canvas.viewport().update()
 
+    def reclassify(self):
+        row = self.objects.currentRow()
+        if row < 0 or not self.change_class.isEnabled():
+            return
+        box = self.canvas.boxes[row]
+        options = {name: key for key, (name, _) in self.canvas.classes.items() if key != box[1]}
+        name, ok = QInputDialog.getItem(self, tr(self, "Change class"), tr(self, "Choose a class"),
+                                        list(options), 0, False)
+        if ok:
+            self.edit(box, (box[0], options[name], *box[2:]))
+
     def delete_box(self):
         row = self.objects.currentRow()
-        if row >= 0:
+        if row >= 0 and self.canvas.isEnabled():
             self.edit(self.canvas.boxes[row], None)
+
+    def sample_color(self, box):
+        """Sample the oriented source pixmap without overlays or viewport scaling."""
+        import numpy as np
+
+        _, _, left, top, right, bottom = box
+        source = QRectF(left, top, right - left, bottom - top)
+        if min(source.width(), source.height()) < 5 or not self.canvas.sceneRect().contains(source):
+            return None
+        # Nearest-neighbor sampling keeps discrete hues and bounds work for large frames.
+        sample = QImage(64, 64, QImage.Format_RGB888)
+        sample.fill(Qt.black)
+        with QPainter(sample) as painter:
+            painter.drawPixmap(QRectF(sample.rect()), self.canvas.source_item.pixmap(), source)
+        return representative_color(np.frombuffer(sample.constBits(), np.uint8).reshape(64, 64, 3))
 
     def edit(self, old, new):
         if old and old[0] < 0:
@@ -481,22 +567,34 @@ class Window(QMainWindow):
             self.decide(new is not None, new[2:] if new else None)
             return
         command = BoxCommand(old, new)
+        if old is None and new and new[1] in self.pending_colors:
+            command.first_color = self.sample_color(new)
         if old and old[0] in self.members:
             track, origin = self.members[old[0]]
             if new is None and origin == "interp":
                 command = TrackCommand(track, old, None, "outside")
             else:
                 command = TrackCommand(track, old, new, "edit")
-        if self.execute(command, False):
-            self.future.clear()
+        self.execute(command, False)
 
-    def execute(self, command, undo):
+    def update_history(self):
+        self.undo_button.setEnabled(bool(self.history))
+        self.redo_button.setEnabled(bool(self.future))
+
+    def execute(self, command, undo, *, replay=False):
         try:
             command.apply(self.store, self.image, undo)
         except (ValueError, sqlite3.Error) as exc:
             self.warn(exc)
             return False
+        if replay:
+            (self.history if undo else self.future).pop()
+        else:
+            self.future.clear()
         (self.future if undo else self.history).append(command)
+        if (not replay and isinstance(command, BoxCommand) and command.old is None
+                and command.new[1] in self.pending_colors):
+            self.refresh_classes(self.canvas.active)
         self.reload()
         current = command.old if undo else command.new
         if current:
@@ -504,9 +602,9 @@ class Window(QMainWindow):
         return True
 
     def undo(self):
-        if self.history and self.execute(self.history[-1], True):
-            self.history.pop()
+        if self.history:
+            self.execute(self.history[-1], True, replay=True)
 
     def redo(self):
-        if self.future and self.execute(self.future[-1], False):
-            self.future.pop()
+        if self.future:
+            self.execute(self.future[-1], False, replay=True)

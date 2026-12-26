@@ -13,11 +13,17 @@ def _worker(pipe, stop, args, ros):
                 if stop.is_set():
                     return
                 pipe.send(("frame", frame))
-            pipe.send(("done", None))
-        except BridgeError as exc:
-            pipe.send(("bridge", str(exc)))
+            terminal = ("done", None)
         except Exception as exc:
-            pipe.send(("error", str(exc)))
+            kind = "bridge" if isinstance(exc, BridgeError) else "error"
+            terminal = (kind, str(exc))
+        if not stop.is_set():
+            try:
+                pipe.send(terminal)
+            except (OSError, EOFError):
+                # The parent closed its reader during cancellation.
+                if not stop.is_set():
+                    raise
 
 
 def preview_frames(project, source, weights, confidence, iou, cancelled, ros=None):
@@ -35,7 +41,7 @@ def preview_frames(project, source, weights, confidence, iou, cancelled, ros=Non
                     continue
                 try:
                     kind, value = reader.recv()
-                except EOFError as exc:
+                except (EOFError, OSError) as exc:
                     raise RuntimeError("Inference worker exited unexpectedly") from exc
                 if kind == "done":
                     return

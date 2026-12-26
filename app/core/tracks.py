@@ -15,6 +15,9 @@ def ensure_tables(db):
         box INTEGER UNIQUE REFERENCES annotations ON DELETE CASCADE,
         origin TEXT NOT NULL CHECK(origin IN ('keyframe','interp','outside')),
         PRIMARY KEY(track,image))""")
+    db.execute("CREATE INDEX IF NOT EXISTS annotations_image ON annotations(image_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS annotations_class ON annotations(class_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS track_points_image ON track_points(image)")
 
 
 def rebuild(db, track):
@@ -56,9 +59,10 @@ def context(store, image):
 
 def snapshot(db, track, extra):
     return db.execute("""SELECT a.id,a.image_id,a.class_id,a.x_min,a.y_min,a.x_max,a.y_max,
-        p.track,p.origin,p.image FROM annotations a LEFT JOIN track_points p ON a.id=p.box
+        p.track,p.origin,p.image,m.origin,m.score FROM annotations a
+        LEFT JOIN track_points p ON a.id=p.box LEFT JOIN accepted_predictions m ON m.box=a.id
         WHERE p.track=? OR a.id=? UNION ALL
-        SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,track,origin,image FROM track_points
+        SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,track,origin,image,NULL,NULL FROM track_points
         WHERE track=? AND box IS NULL ORDER BY 10,1""", (track, extra, track)).fetchall()
 
 
@@ -93,6 +97,9 @@ class TrackCommand:
                 for row in target:
                     if row[0]:
                         db.execute("INSERT INTO annotations VALUES(?,?,?,?,?,?,?)", row[:7])
+                        if row[10] is not None:
+                            db.execute("INSERT INTO accepted_predictions(box,origin,score) VALUES(?,?,?)",
+                                       (row[0], row[10], row[11]))
                     if row[7]:
                         db.execute("INSERT INTO track_points VALUES(?,?,?,?)",
                                    (self.track, row[9], row[0], row[8]))
